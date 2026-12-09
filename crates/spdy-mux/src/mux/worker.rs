@@ -203,6 +203,7 @@ pub(super) fn dispatch_frame_in_worker(
             if fin {
                 if let Some(state) = streams.get_mut(&stream_id) {
                     tracing::debug!(stream_id, "SPDY DATA FIN received, half-closing read side");
+                    state.send_window.mark_read_fin();
                     state.data_tx = None;
                 }
             }
@@ -229,6 +230,7 @@ pub(super) fn dispatch_frame_in_worker(
             // half-close on SYN_REPLY with FIN
             if fin {
                 if let Some(state) = streams.get_mut(&stream_id) {
+                    state.send_window.mark_read_fin();
                     state.data_tx = None;
                 }
             }

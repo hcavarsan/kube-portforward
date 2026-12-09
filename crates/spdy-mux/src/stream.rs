@@ -344,9 +344,12 @@ impl Stream {
 impl Unpin for Stream {}
 
 /// Shared `poll_read` logic for channel-backed streams.
+///
+/// `peer_fin` tells a closed channel that followed a FIN (clean EOF) from one
+/// that did not (`BrokenPipe`).
 fn poll_read_channel(
     rx: &mut mpsc::Receiver<Bytes>, read_buf: &mut Option<Bytes>, read_eof: &mut bool,
-    cx: &mut Context<'_>, buf: &mut ReadBuf<'_>,
+    peer_fin: impl FnOnce() -> bool, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>,
 ) -> Poll<io::Result<()>> {
     if *read_eof {
         return Poll::Ready(Ok(()));
@@ -375,6 +378,9 @@ fn poll_read_channel(
             Poll::Ready(Ok(()))
         }
         Poll::Ready(None) => {
+            if !peer_fin() {
+                return Poll::Ready(Err(closed_without_fin()));
+            }
             *read_eof = true;
             Poll::Ready(Ok(()))
         }
@@ -394,9 +400,12 @@ fn consume_channel_buf(read_buf: &mut Option<Bytes>, amt: usize) {
 }
 
 /// Shared `poll_fill_buf` logic for channel-backed streams.
+///
+/// `peer_fin` tells a closed channel that followed a FIN (clean EOF) from one
+/// that did not (`BrokenPipe`).
 fn poll_fill_buf_channel<'a>(
     rx: &'a mut mpsc::Receiver<Bytes>, read_buf: &'a mut Option<Bytes>, read_eof: &'a mut bool,
-    cx: &mut Context<'_>,
+    peer_fin: impl FnOnce() -> bool, cx: &mut Context<'_>,
 ) -> Poll<io::Result<&'a [u8]>> {
     loop {
         if read_buf.as_ref().is_some_and(|b| !b.is_empty()) {
@@ -411,6 +420,9 @@ fn poll_fill_buf_channel<'a>(
         match rx.poll_recv(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(None) => {
+                if !peer_fin() {
+                    return Poll::Ready(Err(closed_without_fin()));
+                }
                 *read_eof = true;
                 return Poll::Ready(Ok(&[]));
             }
@@ -451,6 +463,15 @@ fn poll_shutdown_opened(
 
 fn broken_pipe() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "mux closed")
+}
+
+/// The stream's channel closed without a FIN: the peer reset it, or the mux
+/// died. Reporting it as EOF would make a cut response look complete.
+fn closed_without_fin() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "stream closed without FIN (reset or transport closed)",
+    )
 }
 
 /// Build a complete SPDY DATA frame in a single allocation and send it as a
@@ -645,8 +666,16 @@ impl AsyncRead for Stream {
                 data_rx,
                 read_buf,
                 read_eof,
+                send_window,
                 ..
-            } => poll_read_channel(data_rx, read_buf, read_eof, cx, buf),
+            } => poll_read_channel(
+                data_rx,
+                read_buf,
+                read_eof,
+                || send_window.read_fin(),
+                cx,
+                buf,
+            ),
             StreamState::Unopened { .. } | StreamState::Transitioning => unreachable!(),
         }
     }
@@ -663,8 +692,9 @@ impl AsyncBufRead for Stream {
                 data_rx,
                 read_buf,
                 read_eof,
+                send_window,
                 ..
-            } => poll_fill_buf_channel(data_rx, read_buf, read_eof, cx),
+            } => poll_fill_buf_channel(data_rx, read_buf, read_eof, || send_window.read_fin(), cx),
             StreamState::Unopened { .. } | StreamState::Transitioning => unreachable!(),
         }
     }
@@ -813,6 +843,15 @@ fn ensure_shared_open(shared: &parking_lot::Mutex<SharedSplitState>) -> io::Resu
     Ok(())
 }
 
+/// Whether the peer half-closed the data stream with FIN. Only meaningful
+/// once the stream is opened, which every read guarantees before polling.
+fn shared_peer_fin(shared: &parking_lot::Mutex<SharedSplitState>) -> bool {
+    match &*shared.lock() {
+        SharedSplitState::Opened(o) => o.send_window.read_fin(),
+        SharedSplitState::Unopened(_) | SharedSplitState::Transitioning => unreachable!(),
+    }
+}
+
 /// Data half of a split SPDY stream: AsyncRead (from pod) + AsyncWrite (to
 /// pod). Lazy open fires on the first real read, non-empty write, or
 /// shutdown through this half.
@@ -841,6 +880,7 @@ impl AsyncRead for DataStream {
             &mut this.data_rx,
             &mut this.read_buf,
             &mut this.read_eof,
+            || shared_peer_fin(&this.shared),
             cx,
             buf,
         )
@@ -857,6 +897,7 @@ impl AsyncBufRead for DataStream {
             &mut this.data_rx,
             &mut this.read_buf,
             &mut this.read_eof,
+            || shared_peer_fin(&this.shared),
             cx,
         )
     }
@@ -943,6 +984,7 @@ impl AsyncRead for ErrorStream {
             &mut this.error_rx,
             &mut this.error_buf,
             &mut this.error_eof,
+            || true,
             cx,
             buf,
         )
@@ -1743,5 +1785,82 @@ mod tests {
             .expect("shutdown on a dead mux must not hang")
             .expect_err("shutdown on an already-closed mux must not silently succeed");
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
+    async fn transport_break_mid_response_reads_broken_pipe() {
+        let (mux, mut peer) = spawn_test_peer(test_config()).await;
+        let mut stream = mux
+            .open_stream_pair(vec![], vec![])
+            .expect("reserve stream pair");
+        let mut first = [0u8; 16];
+        let peer_fut = async {
+            let _error_id = peer.recv_syn_stream().await;
+            let data_id = peer.recv_syn_stream().await;
+            let _ = peer.recv().await;
+            peer.send_data(data_id, b"partial", false);
+        };
+        let (read, ()) = tokio::join!(stream.read(&mut first), peer_fut);
+        assert_eq!(&first[..read.unwrap()], b"partial");
+
+        drop(peer);
+        let result = tokio::time::timeout(TEST_TIMEOUT, async {
+            let mut rest = Vec::new();
+            stream.read_to_end(&mut rest).await.map(|_| rest)
+        })
+        .await
+        .expect("read_to_end timed out");
+        assert!(mux.is_closed());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
+    async fn transport_break_mid_response_reads_broken_pipe_on_split_data_stream() {
+        let (mux, mut peer) = spawn_test_peer(test_config()).await;
+        let (mut data, _errors) = mux.open_stream_pair(vec![], vec![]).unwrap().split();
+        let mut first = [0u8; 16];
+        let peer_fut = async {
+            let _error_id = peer.recv_syn_stream().await;
+            let data_id = peer.recv_syn_stream().await;
+            let _ = peer.recv().await;
+            peer.send_data(data_id, b"partial", false);
+        };
+        let (read, ()) = tokio::join!(data.read(&mut first), peer_fut);
+        assert_eq!(&first[..read.unwrap()], b"partial");
+
+        drop(peer);
+        let result = tokio::time::timeout(TEST_TIMEOUT, data.fill_buf())
+            .await
+            .expect("fill_buf timed out");
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
+    async fn fin_before_transport_break_still_reads_clean_eof() {
+        let (mux, mut peer) = spawn_test_peer(test_config()).await;
+        let mut stream = mux
+            .open_stream_pair(vec![], vec![])
+            .expect("reserve stream pair");
+        let mut first = [0u8; 16];
+        let peer_fut = async {
+            let _error_id = peer.recv_syn_stream().await;
+            let data_id = peer.recv_syn_stream().await;
+            let _ = peer.recv().await;
+            peer.send_data(data_id, b"complete", true);
+        };
+        let (read, ()) = tokio::join!(stream.read(&mut first), peer_fut);
+        assert_eq!(&first[..read.unwrap()], b"complete");
+
+        drop(peer);
+        assert!(
+            wait_until(|| mux.is_closed(), TEST_TIMEOUT).await,
+            "mux must observe the transport break"
+        );
+        let mut rest = Vec::new();
+        let n = tokio::time::timeout(TEST_TIMEOUT, stream.read_to_end(&mut rest))
+            .await
+            .expect("read_to_end timed out")
+            .expect("a FIN received before the break is a clean EOF");
+        assert_eq!(n, 0);
     }
 }
