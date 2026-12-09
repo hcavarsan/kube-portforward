@@ -1,11 +1,9 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use tokio::sync::{
-    mpsc,
-    oneshot,
-};
+use tokio::sync::oneshot;
 
+use super::read_channel::ReadSender;
 use super::window::SendWindow;
 
 /// Command sent to the writer task via `cmd_tx`.
@@ -48,7 +46,7 @@ pub(crate) enum StreamRegistration {
     /// Register a new stream with the worker.
     Open {
         stream_id: u32,
-        data_tx: mpsc::Sender<Bytes>,
+        data_tx: ReadSender,
         reply_tx: oneshot::Sender<Result<(), crate::error::Error>>,
         send_window: Arc<SendWindow>,
     },

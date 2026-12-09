@@ -27,6 +27,8 @@ use tokio_util::sync::PollSender;
 use crate::mux::{
     MuxCommand,
     MuxHandle,
+    ReadReceiver,
+    ReadSender,
     SendWindow,
     StreamRegistration,
 };
@@ -57,12 +59,12 @@ enum StreamState {
         error_headers: Vec<(String, String)>,
         data_headers: Vec<(String, String)>,
         mux: MuxHandle,
-        data_rx: mpsc::Receiver<Bytes>,
-        error_rx: mpsc::Receiver<Bytes>,
+        data_rx: ReadReceiver,
+        error_rx: ReadReceiver,
         /// Sender handed to the data worker at realize time. `Option` so it
         /// can be moved out without re-creating the channel.
-        pending_data_tx: Option<mpsc::Sender<Bytes>>,
-        pending_error_tx: Option<mpsc::Sender<Bytes>>,
+        pending_data_tx: Option<ReadSender>,
+        pending_error_tx: Option<ReadSender>,
         max_frame_size: u32,
         read_buf: Option<Bytes>,
         read_eof: bool,
@@ -72,8 +74,8 @@ enum StreamState {
     },
     Opened {
         data_id: u32,
-        data_rx: mpsc::Receiver<Bytes>,
-        error_rx: mpsc::Receiver<Bytes>,
+        data_rx: ReadReceiver,
+        error_rx: ReadReceiver,
         write_tx: PollSender<MuxCommand>,
         send_window: Arc<SendWindow>,
         max_frame_size: u32,
@@ -184,10 +186,10 @@ pub(crate) struct UnopenedStreamParts {
     pub error_headers: Vec<(String, String)>,
     pub data_headers: Vec<(String, String)>,
     pub mux: MuxHandle,
-    pub data_rx: mpsc::Receiver<Bytes>,
-    pub error_rx: mpsc::Receiver<Bytes>,
-    pub pending_data_tx: mpsc::Sender<Bytes>,
-    pub pending_error_tx: mpsc::Sender<Bytes>,
+    pub data_rx: ReadReceiver,
+    pub error_rx: ReadReceiver,
+    pub pending_data_tx: ReadSender,
+    pub pending_error_tx: ReadSender,
     pub max_frame_size: u32,
 }
 
@@ -345,8 +347,8 @@ impl Unpin for Stream {}
 
 /// Shared `poll_read` logic for channel-backed streams.
 fn poll_read_channel(
-    rx: &mut mpsc::Receiver<Bytes>, read_buf: &mut Option<Bytes>, read_eof: &mut bool,
-    cx: &mut Context<'_>, buf: &mut ReadBuf<'_>,
+    rx: &mut ReadReceiver, read_buf: &mut Option<Bytes>, read_eof: &mut bool, cx: &mut Context<'_>,
+    buf: &mut ReadBuf<'_>,
 ) -> Poll<io::Result<()>> {
     if *read_eof {
         return Poll::Ready(Ok(()));
@@ -366,7 +368,7 @@ fn poll_read_channel(
 
     // poll channel for more data
     match rx.poll_recv(cx) {
-        Poll::Ready(Some(data)) => {
+        Poll::Ready(Ok(Some(data))) => {
             let to_copy = data.len().min(buf.remaining());
             buf.put_slice(&data[..to_copy]);
             if to_copy < data.len() {
@@ -374,10 +376,11 @@ fn poll_read_channel(
             }
             Poll::Ready(Ok(()))
         }
-        Poll::Ready(None) => {
+        Poll::Ready(Ok(None)) => {
             *read_eof = true;
             Poll::Ready(Ok(()))
         }
+        Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
         Poll::Pending => Poll::Pending,
     }
 }
@@ -395,7 +398,7 @@ fn consume_channel_buf(read_buf: &mut Option<Bytes>, amt: usize) {
 
 /// Shared `poll_fill_buf` logic for channel-backed streams.
 fn poll_fill_buf_channel<'a>(
-    rx: &'a mut mpsc::Receiver<Bytes>, read_buf: &'a mut Option<Bytes>, read_eof: &'a mut bool,
+    rx: &'a mut ReadReceiver, read_buf: &'a mut Option<Bytes>, read_eof: &'a mut bool,
     cx: &mut Context<'_>,
 ) -> Poll<io::Result<&'a [u8]>> {
     loop {
@@ -410,11 +413,12 @@ fn poll_fill_buf_channel<'a>(
         }
         match rx.poll_recv(cx) {
             Poll::Pending => return Poll::Pending,
-            Poll::Ready(None) => {
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(None)) => {
                 *read_eof = true;
                 return Poll::Ready(Ok(&[]));
             }
-            Poll::Ready(Some(b)) => {
+            Poll::Ready(Ok(Some(b))) => {
                 *read_buf = Some(b);
             }
         }
@@ -544,8 +548,8 @@ fn poll_write_via_sender(
 /// store, poll again, or wake waiters for.
 fn ensure_realized(
     mux: &MuxHandle, error_headers: &mut Vec<(String, String)>,
-    data_headers: &mut Vec<(String, String)>, pending_data_tx: &mut Option<mpsc::Sender<Bytes>>,
-    pending_error_tx: &mut Option<mpsc::Sender<Bytes>>,
+    data_headers: &mut Vec<(String, String)>, pending_data_tx: &mut Option<ReadSender>,
+    pending_error_tx: &mut Option<ReadSender>,
 ) -> io::Result<OpenedStreamParts> {
     // if pending senders have already been consumed by a previous failed
     // open try, the stream is permanently broken: nothing left to
@@ -751,8 +755,8 @@ struct UnopenedShared {
     error_headers: Vec<(String, String)>,
     data_headers: Vec<(String, String)>,
     mux: MuxHandle,
-    pending_data_tx: Option<mpsc::Sender<Bytes>>,
-    pending_error_tx: Option<mpsc::Sender<Bytes>>,
+    pending_data_tx: Option<ReadSender>,
+    pending_error_tx: Option<ReadSender>,
     release_guard: Option<PairReleaseGuard>,
 }
 
@@ -817,7 +821,7 @@ fn ensure_shared_open(shared: &parking_lot::Mutex<SharedSplitState>) -> io::Resu
 /// pod). Lazy open fires on the first real read, non-empty write, or
 /// shutdown through this half.
 pub struct DataStream {
-    data_rx: mpsc::Receiver<Bytes>,
+    data_rx: ReadReceiver,
     max_frame_size: u32,
     read_buf: Option<Bytes>,
     read_eof: bool,
@@ -920,7 +924,7 @@ impl AsyncWrite for DataStream {
 /// Error half of a split SPDY stream: AsyncRead only (pod error messages).
 /// A read through this half can also trigger the shared lazy open.
 pub struct ErrorStream {
-    error_rx: mpsc::Receiver<Bytes>,
+    error_rx: ReadReceiver,
     error_buf: Option<Bytes>,
     error_eof: bool,
     shared: Arc<parking_lot::Mutex<SharedSplitState>>,
@@ -1742,6 +1746,105 @@ mod tests {
             .await
             .expect("shutdown on a dead mux must not hang")
             .expect_err("shutdown on an already-closed mux must not silently succeed");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    async fn open_and_first_read(mux: &MuxHandle, peer: &mut TestPeer) -> (Stream, u32) {
+        let mut stream = mux
+            .open_stream_pair(vec![], vec![])
+            .expect("reserve stream pair");
+        let mut first = [0u8; 16];
+        let peer_fut = async {
+            let _error_id = peer.recv_syn_stream().await;
+            let data_id = peer.recv_syn_stream().await;
+            let _ = peer.recv().await;
+            peer.send_data(data_id, b"start", false);
+            data_id
+        };
+        let (read, data_id) = tokio::join!(stream.read(&mut first), peer_fut);
+        assert_eq!(&first[..read.unwrap()], b"start");
+        (stream, data_id)
+    }
+
+    #[tokio::test]
+    async fn peer_rst_stream_reads_connection_reset_after_buffered_data() {
+        let (mux, mut peer) = spawn_test_peer(test_config()).await;
+        let (mut stream, data_id) = open_and_first_read(&mux, &mut peer).await;
+        let codec = SpdyCodec::with_max_frame_size(TEST_MAX_FRAME);
+        peer.send_data(data_id, b"partial", false);
+        peer.cmds.send(codec.encode_rst_stream(data_id, 5)).unwrap();
+
+        let mut rest = Vec::new();
+        let err = tokio::time::timeout(TEST_TIMEOUT, stream.read_to_end(&mut rest))
+            .await
+            .expect("read after RST_STREAM must not hang")
+            .expect_err("a reset stream must not read as a clean EOF");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(
+            rest, b"partial",
+            "data queued before the reset is delivered"
+        );
+        assert!(!mux.is_closed(), "the session stays up");
+    }
+
+    #[tokio::test]
+    async fn goaway_reads_broken_pipe_for_streams_above_last_good() {
+        let (mux, mut peer) = spawn_test_peer(test_config()).await;
+        let (mut stream, _data_id) = open_and_first_read(&mux, &mut peer).await;
+        let codec = SpdyCodec::with_max_frame_size(TEST_MAX_FRAME);
+        peer.cmds.send(codec.encode_goaway(0, 0)).unwrap();
+
+        let err = tokio::time::timeout(TEST_TIMEOUT, async {
+            loop {
+                match stream.fill_buf().await {
+                    Ok(available) => {
+                        assert!(!available.is_empty(), "GOAWAY must not read as a clean EOF");
+                        let n = available.len();
+                        stream.consume(n);
+                    }
+                    Err(e) => break e,
+                }
+            }
+        })
+        .await
+        .expect("fill_buf after GOAWAY must not hang");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert!(!mux.is_closed(), "the session stays up");
+    }
+
+    #[tokio::test]
+    async fn fin_before_rst_stream_still_reads_clean_eof() {
+        let (mux, mut peer) = spawn_test_peer(test_config()).await;
+        let (stream, data_id) = open_and_first_read(&mux, &mut peer).await;
+        let (mut data, _errors) = stream.split();
+        let codec = SpdyCodec::with_max_frame_size(TEST_MAX_FRAME);
+        peer.send_data(data_id, b"tail", true);
+        peer.cmds.send(codec.encode_rst_stream(data_id, 5)).unwrap();
+
+        let mut rest = Vec::new();
+        tokio::time::timeout(TEST_TIMEOUT, data.read_to_end(&mut rest))
+            .await
+            .expect("read after FIN must not hang")
+            .expect("a FIN-terminated stream is a clean EOF even if a RST follows");
+        assert_eq!(rest, b"tail");
+    }
+
+    #[tokio::test]
+    async fn transport_break_without_fin_reads_broken_pipe() {
+        let (mux, mut peer) = spawn_test_peer(test_config()).await;
+        let (stream, _data_id) = open_and_first_read(&mux, &mut peer).await;
+        let (mut data, _errors) = stream.split();
+        drop(peer);
+        assert!(
+            wait_until(|| mux.is_closed(), TEST_TIMEOUT).await,
+            "mux must observe the transport break"
+        );
+
+        let mut rest = Vec::new();
+        let err = tokio::time::timeout(TEST_TIMEOUT, data.read_to_end(&mut rest))
+            .await
+            .expect("read on a dead mux must not hang")
+            .expect_err("a response cut by a dead mux must not read as a clean EOF");
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     }
 }
