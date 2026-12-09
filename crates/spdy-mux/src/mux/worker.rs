@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use bytes::Bytes;
 use tokio::sync::{
     mpsc,
     oneshot,
@@ -11,6 +10,10 @@ use tokio_util::sync::CancellationToken;
 use super::commands::{
     MuxCommand,
     StreamRegistration,
+};
+use super::read_channel::{
+    ReadEnd,
+    ReadSender,
 };
 use super::window::SendWindow;
 use super::{
@@ -23,12 +26,23 @@ use crate::error::Error;
 
 /// Per-stream state owned exclusively by one frame worker.
 pub(super) struct StreamState {
-    /// Data sender. `None` after remote FIN (half-close).
-    data_tx: Option<mpsc::Sender<Bytes>>,
+    /// Data sender. `None` once the read side ended (remote FIN, reset or
+    /// GOAWAY).
+    data_tx: Option<ReadSender>,
     send_window: Arc<SendWindow>,
     /// Bytes delivered to the per-stream channel since the last
     /// WINDOW_UPDATE was sent.
     consumed_since_update: u64,
+}
+
+impl StreamState {
+    /// Closes the read side and records why. A no-op once it ended, so the
+    /// first reason (a FIN before a later RST_STREAM) stays.
+    fn end_read(&mut self, end: ReadEnd) {
+        if let Some(tx) = self.data_tx.take() {
+            tx.finish(end);
+        }
+    }
 }
 
 /// Owns a shard of streams partitioned by `stream_id % FRAME_WORKERS`.
@@ -203,8 +217,7 @@ pub(super) fn dispatch_frame_in_worker(
             if fin {
                 if let Some(state) = streams.get_mut(&stream_id) {
                     tracing::debug!(stream_id, "SPDY DATA FIN received, half-closing read side");
-                    state.send_window.mark_read_fin();
-                    state.data_tx = None;
+                    state.end_read(ReadEnd::Fin);
                 }
             }
         }
@@ -230,8 +243,7 @@ pub(super) fn dispatch_frame_in_worker(
             // half-close on SYN_REPLY with FIN
             if fin {
                 if let Some(state) = streams.get_mut(&stream_id) {
-                    state.send_window.mark_read_fin();
-                    state.data_tx = None;
+                    state.end_read(ReadEnd::Fin);
                 }
             }
         }
@@ -242,7 +254,8 @@ pub(super) fn dispatch_frame_in_worker(
             // via RST_STREAM, the caller learns through the poisoned window,
             // not through an awaited oneshot.
             tracing::debug!(stream_id, status, "SPDY RST_STREAM received");
-            if let Some(state) = streams.remove(&stream_id) {
+            if let Some(mut state) = streams.remove(&stream_id) {
+                state.end_read(ReadEnd::Reset);
                 state.send_window.close();
             }
             if let Some(reply_tx) = pending_replies.remove(&stream_id) {
@@ -310,7 +323,8 @@ pub(super) fn apply_registration(
                 .collect();
 
             for id in bad_ids {
-                if let Some(state) = streams.remove(&id) {
+                if let Some(mut state) = streams.remove(&id) {
+                    state.end_read(ReadEnd::GoAway);
                     state.send_window.close();
                 }
                 if let Some(reply_tx) = pending_replies.remove(&id) {

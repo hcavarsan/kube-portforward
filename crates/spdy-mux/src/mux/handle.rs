@@ -6,7 +6,6 @@ use std::sync::atomic::{
     Ordering,
 };
 
-use bytes::Bytes;
 use tokio::sync::{
     mpsc,
     oneshot,
@@ -20,6 +19,10 @@ use super::commands::{
     StreamRegistration,
 };
 use super::config::MuxConfig;
+use super::read_channel::{
+    ReadSender,
+    channel as read_channel,
+};
 use super::reader::{
     ReaderChannels,
     ReaderConfig,
@@ -368,8 +371,8 @@ impl MuxHandle {
         // pre-arrival DATA / FIN / RST frames addressed to this stream
         // (after `realize_portforward_pair` registers it) reach the
         // user-facing receivers.
-        let (error_tx, error_rx) = mpsc::channel(self.stream_error_buffer);
-        let (data_tx, data_rx) = mpsc::channel(self.stream_data_buffer);
+        let (error_tx, error_rx) = read_channel(self.stream_error_buffer);
+        let (data_tx, data_rx) = read_channel(self.stream_data_buffer);
 
         let max_frame = self.max_frame_size.load(Ordering::Acquire);
 
@@ -412,7 +415,7 @@ impl MuxHandle {
     /// caller's `poll_write`/`poll_read` as `BrokenPipe`.
     pub(crate) fn realize_stream_pair(
         &self, error_headers: Vec<(String, String)>, data_headers: Vec<(String, String)>,
-        pending_data_tx: mpsc::Sender<Bytes>, pending_error_tx: mpsc::Sender<Bytes>,
+        pending_data_tx: ReadSender, pending_error_tx: ReadSender,
     ) -> Result<OpenedStreamParts, Error> {
         if self.closed.is_cancelled() {
             return Err(Error::MuxClosed);

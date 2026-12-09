@@ -39,6 +39,7 @@ mod supervisor;
 
 // crate-internal modules
 mod commands;
+mod read_channel;
 mod reader;
 mod window;
 mod worker;
@@ -87,4 +88,8 @@ pub(crate) use commands::{
 };
 pub use config::MuxConfig;
 pub(crate) use handle::MuxHandle;
+pub(crate) use read_channel::{
+    ReadReceiver,
+    ReadSender,
+};
 pub(crate) use window::SendWindow;
