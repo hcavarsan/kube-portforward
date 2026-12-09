@@ -1,12 +1,49 @@
 use std::sync::Arc;
+use std::sync::atomic::{
+    AtomicBool,
+    Ordering,
+};
 
 use bytes::Bytes;
 use tokio::sync::{
     mpsc,
     oneshot,
 };
+use tokio_util::sync::CancellationToken;
 
 use super::window::SendWindow;
+
+/// Tells the end of a data stream's read side that follows a FIN from the
+/// end that doesn't.
+///
+/// The worker drops the stream's data sender both on a FIN and when the
+/// session goes away, and the receiver sees the same closed channel in both
+/// cases. The worker marks the FIN before it drops the sender, so a closed
+/// channel with no FIN on a closed session means the response was cut.
+#[derive(Clone)]
+pub(crate) struct ReadEnd {
+    fin: Arc<AtomicBool>,
+    closed: CancellationToken,
+}
+
+impl ReadEnd {
+    pub(crate) fn new(closed: CancellationToken) -> Self {
+        Self {
+            fin: Arc::new(AtomicBool::new(false)),
+            closed,
+        }
+    }
+
+    pub(crate) fn mark_fin(&self) {
+        self.fin.store(true, Ordering::Release);
+    }
+
+    /// True when the data channel closed without a FIN because the session
+    /// closed.
+    pub(crate) fn is_cut(&self) -> bool {
+        !self.fin.load(Ordering::Acquire) && self.closed.is_cancelled()
+    }
+}
 
 /// Command sent to the writer task via `cmd_tx`.
 pub(crate) enum MuxCommand {
@@ -49,6 +86,8 @@ pub(crate) enum StreamRegistration {
     Open {
         stream_id: u32,
         data_tx: mpsc::Sender<Bytes>,
+        /// Marks a FIN on the data stream; `None` for the error stream.
+        read_end: Option<ReadEnd>,
         reply_tx: oneshot::Sender<Result<(), crate::error::Error>>,
         send_window: Arc<SendWindow>,
     },
