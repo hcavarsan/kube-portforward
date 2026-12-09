@@ -6,7 +6,6 @@ use std::sync::atomic::{
     Ordering,
 };
 
-use bytes::Bytes;
 use tokio::sync::{
     mpsc,
     oneshot,
@@ -20,6 +19,10 @@ use super::commands::{
     StreamRegistration,
 };
 use super::config::MuxConfig;
+use super::inbound::{
+    self,
+    InboundTx,
+};
 use super::reader::{
     ReaderChannels,
     ReaderConfig,
@@ -91,10 +94,10 @@ pub(crate) struct MuxHandle {
     local_operating_max: u32,
     /// Whether GOAWAY was received. No new streams accepted after this.
     goaway_received: Arc<AtomicBool>,
-    /// Per-stream data channel buffer size.
-    stream_data_buffer: usize,
-    /// Per-stream error channel buffer size.
-    stream_error_buffer: usize,
+    /// Dedicated WINDOW_UPDATE channel, used by the stream read path.
+    window_tx: mpsc::Sender<MuxCommand>,
+    /// Receive window advertised to the peer, per stream.
+    recv_window: u32,
     /// Max frame size for outgoing DATA (from config, may be updated by peer
     /// SETTINGS).
     max_frame_size: Arc<AtomicU32>,
@@ -185,8 +188,8 @@ impl MuxHandle {
             local_max_concurrent: config.max_concurrent_streams,
             local_operating_max: config.operating_max_streams,
             goaway_received: Arc::clone(&goaway_received),
-            stream_data_buffer: config.stream_data_buffer,
-            stream_error_buffer: config.stream_error_buffer,
+            window_tx: window_tx.clone(),
+            recv_window: config.initial_window_size,
             max_frame_size: Arc::clone(&max_frame_size),
             closed: closed.clone(),
         };
@@ -219,9 +222,7 @@ impl MuxHandle {
         let mut frame_rxs_iter = frame_rxs.into_iter();
         for worker_id in 0..FRAME_WORKERS {
             let w_control_tx = handle.control_tx.clone();
-            let w_window_tx = window_tx.clone();
             let w_cancel = closed.clone();
-            let w_initial_window = config.initial_window_size;
             let w_reg_rx = reg_rxs_iter.next().expect("reg_rx per worker");
             let w_close_reg_rx = close_reg_rxs_iter.next().expect("close_reg_rx per worker");
             let w_frame_rx = frame_rxs_iter.next().expect("frame_rx per worker");
@@ -232,9 +233,7 @@ impl MuxHandle {
                     w_reg_rx,
                     w_close_reg_rx,
                     w_control_tx,
-                    w_window_tx,
                     w_cancel,
-                    w_initial_window,
                 )
                 .await;
                 "worker"
@@ -368,8 +367,8 @@ impl MuxHandle {
         // pre-arrival DATA / FIN / RST frames addressed to this stream
         // (after `realize_portforward_pair` registers it) reach the
         // user-facing receivers.
-        let (error_tx, error_rx) = mpsc::channel(self.stream_error_buffer);
-        let (data_tx, data_rx) = mpsc::channel(self.stream_data_buffer);
+        let (error_tx, error_rx) = inbound::channel(self.recv_window, self.window_tx.clone());
+        let (data_tx, data_rx) = inbound::channel(self.recv_window, self.window_tx.clone());
 
         let max_frame = self.max_frame_size.load(Ordering::Acquire);
 
@@ -412,7 +411,7 @@ impl MuxHandle {
     /// caller's `poll_write`/`poll_read` as `BrokenPipe`.
     pub(crate) fn realize_stream_pair(
         &self, error_headers: Vec<(String, String)>, data_headers: Vec<(String, String)>,
-        pending_data_tx: mpsc::Sender<Bytes>, pending_error_tx: mpsc::Sender<Bytes>,
+        pending_data_tx: InboundTx, pending_error_tx: InboundTx,
     ) -> Result<OpenedStreamParts, Error> {
         if self.closed.is_cancelled() {
             return Err(Error::MuxClosed);
