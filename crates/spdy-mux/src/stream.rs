@@ -1744,4 +1744,47 @@ mod tests {
             .expect_err("shutdown on an already-closed mux must not silently succeed");
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     }
+
+    #[tokio::test]
+    async fn burst_in_one_transport_read_keeps_every_frame() {
+        let config = MuxConfig {
+            stream_data_buffer: 1024,
+            ..test_config()
+        };
+        let (mux, mut peer) = spawn_test_peer(config).await;
+        let mut stream = mux
+            .open_stream_pair(vec![], vec![])
+            .expect("reserve stream pair");
+        let mut first = [0u8; 16];
+        let peer_fut = async {
+            let _error_id = peer.recv_syn_stream().await;
+            let data_id = peer.recv_syn_stream().await;
+            let _ = peer.recv().await;
+            peer.send_data(data_id, b"start", false);
+            data_id
+        };
+        let (read, data_id) = tokio::join!(stream.read(&mut first), peer_fut);
+        assert_eq!(&first[..read.expect("first read")], b"start");
+
+        // more frames than `worker_queue_size`, delivered in one transport
+        // write
+        let codec = SpdyCodec::with_max_frame_size(TEST_MAX_FRAME);
+        let frames = test_config().worker_queue_size * 2 + 44;
+        let mut wire = Vec::new();
+        let mut expected = Vec::new();
+        for i in 0..frames {
+            let chunk = [(i % 251) as u8; 10];
+            wire.extend_from_slice(&codec.encode_data(data_id, &chunk, i == frames - 1));
+            expected.extend_from_slice(&chunk);
+        }
+        peer.cmds.send(wire).expect("peer task still running");
+
+        let mut rest = Vec::new();
+        tokio::time::timeout(TEST_TIMEOUT, stream.read_to_end(&mut rest))
+            .await
+            .expect("read must finish")
+            .expect("read must end cleanly");
+        assert_eq!(rest.len(), expected.len(), "stream was truncated");
+        assert_eq!(rest, expected);
+    }
 }

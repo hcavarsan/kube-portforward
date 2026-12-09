@@ -170,7 +170,7 @@ pub(super) async fn run_reader<R: WsFrameReader>(parts: ReaderParts<R>, config: 
                                         session_recv_consumed: &mut session_recv_consumed,
                                         codec: &mut codec,
                                     };
-                                    if route_frame(frame, &mut ctx).is_err() {
+                                    if route_frame(frame, &mut ctx).await.is_err() {
                                         should_break = true;
                                         break;
                                     }
@@ -238,10 +238,28 @@ pub(super) async fn run_reader<R: WsFrameReader>(parts: ReaderParts<R>, config: 
     // or by this function dropping frame_txs).
 }
 
+/// Hands a stream-keyed frame to its worker, waiting while the worker queue
+/// is full. The reader stops decoding meanwhile, so the transport applies
+/// backpressure to the peer instead of the frame being dropped. Workers
+/// never block on the reader, so the wait ends once the worker catches up.
+/// Fails once the session is cancelled or the worker is gone.
+async fn send_to_worker(
+    ctx: &ReaderContext<'_>, stream_id: u32, frame: Frame,
+) -> Result<(), Error> {
+    let worker = (stream_id % FRAME_WORKERS as u32) as usize;
+    tokio::select! {
+        biased;
+        () = ctx.shared.cancel.cancelled() => Err(Error::MuxClosed),
+        sent = ctx.channels.frame_txs[worker].send(frame) => {
+            sent.map_err(|_| Error::MuxClosed)
+        }
+    }
+}
+
 /// Routes a decoded SPDY frame. Handles session-level frames inline and
 /// dispatches stream-keyed frames to the appropriate worker. Sends control
 /// commands to `control_tx` for priority processing by the writer.
-pub(super) fn route_frame(frame: Frame, ctx: &mut ReaderContext<'_>) -> Result<(), Error> {
+pub(super) async fn route_frame(frame: Frame, ctx: &mut ReaderContext<'_>) -> Result<(), Error> {
     match frame {
         Frame::Data {
             stream_id,
@@ -275,26 +293,10 @@ pub(super) fn route_frame(frame: Frame, ctx: &mut ReaderContext<'_>) -> Result<(
                     }
                 }
             }
-            let worker = (stream_id % FRAME_WORKERS as u32) as usize;
-            if ctx.channels.frame_txs[worker].try_send(frame).is_err() {
-                tracing::debug!(
-                    stream_id,
-                    "SPDY reader: worker queue full/closed, dropping frame"
-                );
-                let _ = ctx.channels.control_tx.try_send(MuxCommand::CloseStream {
-                    stream_id,
-                    status: RST_STATUS_FLOW_CONTROL,
-                });
-            }
+            send_to_worker(ctx, stream_id, frame).await?;
         }
         Frame::SynReply { stream_id, .. } | Frame::RstStream { stream_id, .. } => {
-            let worker = (stream_id % FRAME_WORKERS as u32) as usize;
-            if ctx.channels.frame_txs[worker].try_send(frame).is_err() {
-                tracing::debug!(
-                    stream_id,
-                    "SPDY reader: worker queue full/closed, dropping frame"
-                );
-            }
+            send_to_worker(ctx, stream_id, frame).await?;
         }
         Frame::WindowUpdate {
             stream_id,
@@ -304,20 +306,17 @@ pub(super) fn route_frame(frame: Frame, ctx: &mut ReaderContext<'_>) -> Result<(
                 // session-level WINDOW_UPDATE: handle inline
                 ctx.shared.session_send_window.replenish(delta_window_size);
             } else {
-                // per-stream WINDOW_UPDATE: route to worker
-                let worker = (stream_id % FRAME_WORKERS as u32) as usize;
-                if ctx.channels.frame_txs[worker]
-                    .try_send(Frame::WindowUpdate {
+                // per-stream WINDOW_UPDATE: route to worker. Dropping it
+                // would lose send credit the peer already granted.
+                send_to_worker(
+                    ctx,
+                    stream_id,
+                    Frame::WindowUpdate {
                         stream_id,
                         delta_window_size,
-                    })
-                    .is_err()
-                {
-                    tracing::trace!(
-                        stream_id,
-                        "SPDY reader: worker queue full/closed for WINDOW_UPDATE"
-                    );
-                }
+                    },
+                )
+                .await?;
             }
         }
 
