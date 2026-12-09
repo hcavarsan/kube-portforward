@@ -83,7 +83,6 @@ pub(super) const MAX_STREAM_ID: u32 = 0x7FFF_FFFF;
 // re-exports
 pub(crate) use commands::{
     MuxCommand,
-    ReadEnd,
     StreamRegistration,
 };
 pub use config::MuxConfig;

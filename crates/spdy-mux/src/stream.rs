@@ -27,7 +27,6 @@ use tokio_util::sync::PollSender;
 use crate::mux::{
     MuxCommand,
     MuxHandle,
-    ReadEnd,
     SendWindow,
     StreamRegistration,
 };
@@ -63,7 +62,6 @@ enum StreamState {
         /// Sender handed to the data worker at realize time. `Option` so it
         /// can be moved out without re-creating the channel.
         pending_data_tx: Option<mpsc::Sender<Bytes>>,
-        data_end: ReadEnd,
         pending_error_tx: Option<mpsc::Sender<Bytes>>,
         max_frame_size: u32,
         read_buf: Option<Bytes>,
@@ -79,7 +77,6 @@ enum StreamState {
         write_tx: PollSender<MuxCommand>,
         send_window: Arc<SendWindow>,
         max_frame_size: u32,
-        data_end: ReadEnd,
         read_buf: Option<Bytes>,
         read_eof: bool,
         graceful_shutdown: Arc<AtomicBool>,
@@ -190,7 +187,6 @@ pub(crate) struct UnopenedStreamParts {
     pub data_rx: mpsc::Receiver<Bytes>,
     pub error_rx: mpsc::Receiver<Bytes>,
     pub pending_data_tx: mpsc::Sender<Bytes>,
-    pub data_end: ReadEnd,
     pub pending_error_tx: mpsc::Sender<Bytes>,
     pub max_frame_size: u32,
 }
@@ -216,7 +212,6 @@ impl Stream {
             data_rx,
             error_rx,
             pending_data_tx,
-            data_end,
             pending_error_tx,
             max_frame_size,
         } = parts;
@@ -229,7 +224,6 @@ impl Stream {
                 data_rx,
                 error_rx,
                 pending_data_tx: Some(pending_data_tx),
-                data_end,
                 pending_error_tx: Some(pending_error_tx),
                 max_frame_size,
                 read_buf: None,
@@ -271,7 +265,6 @@ impl Stream {
                 data_rx,
                 error_rx,
                 pending_data_tx,
-                data_end,
                 pending_error_tx,
                 max_frame_size,
                 read_buf,
@@ -285,7 +278,6 @@ impl Stream {
                         data_headers,
                         mux,
                         pending_data_tx,
-                        data_end: data_end.clone(),
                         pending_error_tx,
                         release_guard,
                     },
@@ -294,7 +286,6 @@ impl Stream {
                     DataStream {
                         data_rx,
                         max_frame_size,
-                        data_end,
                         read_buf,
                         read_eof,
                         shared: Arc::clone(&shared),
@@ -314,7 +305,6 @@ impl Stream {
                 write_tx,
                 send_window,
                 max_frame_size,
-                data_end,
                 read_buf,
                 read_eof,
                 graceful_shutdown,
@@ -332,7 +322,6 @@ impl Stream {
                     DataStream {
                         data_rx,
                         max_frame_size,
-                        data_end,
                         read_buf,
                         read_eof,
                         shared: Arc::clone(&shared),
@@ -357,7 +346,7 @@ impl Unpin for Stream {}
 /// Shared `poll_read` logic for channel-backed streams.
 fn poll_read_channel(
     rx: &mut mpsc::Receiver<Bytes>, read_buf: &mut Option<Bytes>, read_eof: &mut bool,
-    end: Option<&ReadEnd>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>,
+    cx: &mut Context<'_>, buf: &mut ReadBuf<'_>,
 ) -> Poll<io::Result<()>> {
     if *read_eof {
         return Poll::Ready(Ok(()));
@@ -386,9 +375,6 @@ fn poll_read_channel(
             Poll::Ready(Ok(()))
         }
         Poll::Ready(None) => {
-            if end.is_some_and(ReadEnd::is_cut) {
-                return Poll::Ready(Err(broken_pipe()));
-            }
             *read_eof = true;
             Poll::Ready(Ok(()))
         }
@@ -410,7 +396,7 @@ fn consume_channel_buf(read_buf: &mut Option<Bytes>, amt: usize) {
 /// Shared `poll_fill_buf` logic for channel-backed streams.
 fn poll_fill_buf_channel<'a>(
     rx: &'a mut mpsc::Receiver<Bytes>, read_buf: &'a mut Option<Bytes>, read_eof: &'a mut bool,
-    end: Option<&ReadEnd>, cx: &mut Context<'_>,
+    cx: &mut Context<'_>,
 ) -> Poll<io::Result<&'a [u8]>> {
     loop {
         if read_buf.as_ref().is_some_and(|b| !b.is_empty()) {
@@ -425,9 +411,6 @@ fn poll_fill_buf_channel<'a>(
         match rx.poll_recv(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(None) => {
-                if end.is_some_and(ReadEnd::is_cut) {
-                    return Poll::Ready(Err(broken_pipe()));
-                }
                 *read_eof = true;
                 return Poll::Ready(Ok(&[]));
             }
@@ -561,8 +544,7 @@ fn poll_write_via_sender(
 /// store, poll again, or wake waiters for.
 fn ensure_realized(
     mux: &MuxHandle, error_headers: &mut Vec<(String, String)>,
-    data_headers: &mut Vec<(String, String)>, data_end: &ReadEnd,
-    pending_data_tx: &mut Option<mpsc::Sender<Bytes>>,
+    data_headers: &mut Vec<(String, String)>, pending_data_tx: &mut Option<mpsc::Sender<Bytes>>,
     pending_error_tx: &mut Option<mpsc::Sender<Bytes>>,
 ) -> io::Result<OpenedStreamParts> {
     // if pending senders have already been consumed by a previous failed
@@ -574,7 +556,6 @@ fn ensure_realized(
     mux.realize_stream_pair(
         std::mem::take(error_headers),
         std::mem::take(data_headers),
-        data_end.clone(),
         data_tx,
         error_tx,
     )
@@ -586,7 +567,6 @@ fn finish_unopened_stream(this: &mut Stream, parts: OpenedStreamParts) {
     let StreamState::Unopened {
         mux,
         data_rx,
-        data_end,
         error_rx,
         max_frame_size,
         read_buf,
@@ -615,7 +595,6 @@ fn finish_unopened_stream(this: &mut Stream, parts: OpenedStreamParts) {
     this.state = StreamState::Opened {
         data_id: parts.data_id,
         data_rx,
-        data_end,
         error_rx,
         write_tx,
         send_window: parts.send_window,
@@ -635,14 +614,12 @@ fn ensure_open(this: &mut Stream) -> io::Result<()> {
             data_headers,
             mux,
             pending_data_tx,
-            data_end,
             pending_error_tx,
             ..
         } => ensure_realized(
             mux,
             error_headers,
             data_headers,
-            data_end,
             pending_data_tx,
             pending_error_tx,
         )?,
@@ -666,11 +643,10 @@ impl AsyncRead for Stream {
         match &mut this.state {
             StreamState::Opened {
                 data_rx,
-                data_end,
                 read_buf,
                 read_eof,
                 ..
-            } => poll_read_channel(data_rx, read_buf, read_eof, Some(&*data_end), cx, buf),
+            } => poll_read_channel(data_rx, read_buf, read_eof, cx, buf),
             StreamState::Unopened { .. } | StreamState::Transitioning => unreachable!(),
         }
     }
@@ -685,11 +661,10 @@ impl AsyncBufRead for Stream {
         match &mut this.state {
             StreamState::Opened {
                 data_rx,
-                data_end,
                 read_buf,
                 read_eof,
                 ..
-            } => poll_fill_buf_channel(data_rx, read_buf, read_eof, Some(&*data_end), cx),
+            } => poll_fill_buf_channel(data_rx, read_buf, read_eof, cx),
             StreamState::Unopened { .. } | StreamState::Transitioning => unreachable!(),
         }
     }
@@ -777,7 +752,6 @@ struct UnopenedShared {
     data_headers: Vec<(String, String)>,
     mux: MuxHandle,
     pending_data_tx: Option<mpsc::Sender<Bytes>>,
-    data_end: ReadEnd,
     pending_error_tx: Option<mpsc::Sender<Bytes>>,
     release_guard: Option<PairReleaseGuard>,
 }
@@ -830,7 +804,6 @@ fn ensure_shared_open(shared: &parking_lot::Mutex<SharedSplitState>) -> io::Resu
             &u.mux,
             &mut u.error_headers,
             &mut u.data_headers,
-            &u.data_end,
             &mut u.pending_data_tx,
             &mut u.pending_error_tx,
         )?,
@@ -845,7 +818,6 @@ fn ensure_shared_open(shared: &parking_lot::Mutex<SharedSplitState>) -> io::Resu
 /// shutdown through this half.
 pub struct DataStream {
     data_rx: mpsc::Receiver<Bytes>,
-    data_end: ReadEnd,
     max_frame_size: u32,
     read_buf: Option<Bytes>,
     read_eof: bool,
@@ -869,7 +841,6 @@ impl AsyncRead for DataStream {
             &mut this.data_rx,
             &mut this.read_buf,
             &mut this.read_eof,
-            Some(&this.data_end),
             cx,
             buf,
         )
@@ -886,7 +857,6 @@ impl AsyncBufRead for DataStream {
             &mut this.data_rx,
             &mut this.read_buf,
             &mut this.read_eof,
-            Some(&this.data_end),
             cx,
         )
     }
@@ -973,7 +943,6 @@ impl AsyncRead for ErrorStream {
             &mut this.error_rx,
             &mut this.error_buf,
             &mut this.error_eof,
-            None,
             cx,
             buf,
         )
@@ -1817,73 +1786,5 @@ mod tests {
             .expect("read must end cleanly");
         assert_eq!(rest.len(), expected.len(), "stream was truncated");
         assert_eq!(rest, expected);
-    }
-
-    /// Opens a pair, has the peer send `partial` on the data stream (with
-    /// `fin`), then drops the peer so the transport goes away.
-    async fn read_partial_then_break_transport(fin: bool) -> (MuxHandle, Stream) {
-        let (mux, mut peer) = spawn_test_peer(test_config()).await;
-        let mut stream = mux
-            .open_stream_pair(vec![], vec![])
-            .expect("reserve stream pair");
-        let mut first = [0u8; 16];
-        let peer_fut = async {
-            let _error_id = peer.recv_syn_stream().await;
-            let data_id = peer.recv_syn_stream().await;
-            let _ = peer.recv().await;
-            peer.send_data(data_id, b"partial", fin);
-        };
-        let (read, ()) = tokio::join!(stream.read(&mut first), peer_fut);
-        assert_eq!(&first[..read.expect("first read")], b"partial");
-        drop(peer);
-        (mux, stream)
-    }
-
-    #[tokio::test]
-    async fn transport_break_mid_response_reads_broken_pipe() {
-        let (mux, mut stream) = read_partial_then_break_transport(false).await;
-        let result = tokio::time::timeout(TEST_TIMEOUT, async {
-            let mut rest = Vec::new();
-            stream.read_to_end(&mut rest).await.map(|_| rest)
-        })
-        .await
-        .expect("read_to_end timed out");
-        assert!(mux.is_closed());
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
-    }
-
-    #[tokio::test]
-    async fn transport_break_mid_response_reads_broken_pipe_on_split_stream() {
-        let (_mux, stream) = read_partial_then_break_transport(false).await;
-        let (mut data, _errors) = stream.split();
-        let result = tokio::time::timeout(TEST_TIMEOUT, async {
-            let mut rest = Vec::new();
-            data.read_to_end(&mut rest).await.map(|_| rest)
-        })
-        .await
-        .expect("read_to_end timed out");
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
-        let fill = tokio::time::timeout(TEST_TIMEOUT, data.fill_buf())
-            .await
-            .expect("fill_buf timed out");
-        assert_eq!(fill.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
-    }
-
-    #[tokio::test]
-    async fn fin_before_transport_break_still_reads_clean_eof() {
-        let (mux, mut stream) = read_partial_then_break_transport(true).await;
-        tokio::time::timeout(TEST_TIMEOUT, async {
-            while !mux.is_closed() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("mux did not close after the transport broke");
-        let mut rest = Vec::new();
-        let n = tokio::time::timeout(TEST_TIMEOUT, stream.read_to_end(&mut rest))
-            .await
-            .expect("read_to_end timed out")
-            .expect("a FIN before the break is a complete response");
-        assert_eq!(n, 0);
     }
 }

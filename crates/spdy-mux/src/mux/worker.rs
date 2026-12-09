@@ -10,7 +10,6 @@ use tokio_util::sync::CancellationToken;
 
 use super::commands::{
     MuxCommand,
-    ReadEnd,
     StreamRegistration,
 };
 use super::window::SendWindow;
@@ -26,24 +25,10 @@ use crate::error::Error;
 pub(super) struct StreamState {
     /// Data sender. `None` after remote FIN (half-close).
     data_tx: Option<mpsc::Sender<Bytes>>,
-    /// Marks the FIN for the data stream's reader. `None` for the error
-    /// stream.
-    read_end: Option<ReadEnd>,
     send_window: Arc<SendWindow>,
     /// Bytes delivered to the per-stream channel since the last
     /// WINDOW_UPDATE was sent.
     consumed_since_update: u64,
-}
-
-impl StreamState {
-    /// Remote FIN: records it for the reader, then drops the data sender so
-    /// the reader sees a clean end after the queued data.
-    fn finish_read(&mut self) {
-        if let Some(read_end) = &self.read_end {
-            read_end.mark_fin();
-        }
-        self.data_tx = None;
-    }
 }
 
 /// Owns a shard of streams partitioned by `stream_id % FRAME_WORKERS`.
@@ -218,7 +203,7 @@ pub(super) fn dispatch_frame_in_worker(
             if fin {
                 if let Some(state) = streams.get_mut(&stream_id) {
                     tracing::debug!(stream_id, "SPDY DATA FIN received, half-closing read side");
-                    state.finish_read();
+                    state.data_tx = None;
                 }
             }
         }
@@ -244,7 +229,7 @@ pub(super) fn dispatch_frame_in_worker(
             // half-close on SYN_REPLY with FIN
             if fin {
                 if let Some(state) = streams.get_mut(&stream_id) {
-                    state.finish_read();
+                    state.data_tx = None;
                 }
             }
         }
@@ -287,7 +272,6 @@ pub(super) fn apply_registration(
         StreamRegistration::Open {
             stream_id,
             data_tx,
-            read_end,
             reply_tx,
             send_window,
         } => {
@@ -295,7 +279,6 @@ pub(super) fn apply_registration(
                 stream_id,
                 StreamState {
                     data_tx: Some(data_tx),
-                    read_end,
                     send_window,
                     consumed_since_update: 0,
                 },

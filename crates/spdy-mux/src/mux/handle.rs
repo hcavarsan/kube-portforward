@@ -17,7 +17,6 @@ use tokio_util::sync::CancellationToken;
 use super::commands::{
     MuxCommand,
     OpenState,
-    ReadEnd,
     StreamRegistration,
 };
 use super::config::MuxConfig;
@@ -370,7 +369,6 @@ impl MuxHandle {
         // (after `realize_portforward_pair` registers it) reach the
         // user-facing receivers.
         let (error_tx, error_rx) = mpsc::channel(self.stream_error_buffer);
-        let data_end = ReadEnd::new(self.closed.clone());
         let (data_tx, data_rx) = mpsc::channel(self.stream_data_buffer);
 
         let max_frame = self.max_frame_size.load(Ordering::Acquire);
@@ -382,7 +380,6 @@ impl MuxHandle {
             data_rx,
             error_rx,
             pending_data_tx: data_tx,
-            data_end,
             pending_error_tx: error_tx,
             max_frame_size: max_frame,
         }))
@@ -415,8 +412,7 @@ impl MuxHandle {
     /// caller's `poll_write`/`poll_read` as `BrokenPipe`.
     pub(crate) fn realize_stream_pair(
         &self, error_headers: Vec<(String, String)>, data_headers: Vec<(String, String)>,
-        data_end: ReadEnd, pending_data_tx: mpsc::Sender<Bytes>,
-        pending_error_tx: mpsc::Sender<Bytes>,
+        pending_data_tx: mpsc::Sender<Bytes>, pending_error_tx: mpsc::Sender<Bytes>,
     ) -> Result<OpenedStreamParts, Error> {
         if self.closed.is_cancelled() {
             return Err(Error::MuxClosed);
@@ -474,7 +470,6 @@ impl MuxHandle {
             .try_send(StreamRegistration::Open {
                 stream_id: error_id,
                 data_tx: pending_error_tx,
-                read_end: None,
                 reply_tx: error_reply_tx,
                 send_window: Arc::clone(&error_send_window),
             }) {
@@ -494,7 +489,6 @@ impl MuxHandle {
         match self.reg_tx_for(data_id).try_send(StreamRegistration::Open {
             stream_id: data_id,
             data_tx: pending_data_tx,
-            read_end: Some(data_end),
             reply_tx: data_reply_tx,
             send_window: Arc::clone(&data_send_window),
         }) {
