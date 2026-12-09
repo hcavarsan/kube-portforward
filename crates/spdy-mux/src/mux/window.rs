@@ -1,4 +1,5 @@
 use std::sync::atomic::{
+    AtomicBool,
     AtomicI64,
     Ordering,
 };
@@ -11,6 +12,7 @@ use futures::task::AtomicWaker;
 pub(crate) struct SendWindow {
     remaining: AtomicI64,
     waker: AtomicWaker,
+    read_fin: AtomicBool,
 }
 
 impl SendWindow {
@@ -18,6 +20,7 @@ impl SendWindow {
         Self {
             remaining: AtomicI64::new(initial as i64),
             waker: AtomicWaker::new(),
+            read_fin: AtomicBool::new(false),
         }
     }
 
@@ -76,5 +79,17 @@ impl SendWindow {
     /// Check if the window has been poisoned (stream closed).
     pub(crate) fn is_closed(&self) -> bool {
         self.remaining.load(Ordering::Acquire) == i64::MIN
+    }
+
+    /// Record that the peer half-closed the stream with FIN. The worker calls
+    /// this before it drops the stream's data sender, so a reader that sees the
+    /// channel closed can tell a FIN from a reset or a dead mux.
+    pub(crate) fn mark_read_fin(&self) {
+        self.read_fin.store(true, Ordering::Release);
+    }
+
+    /// Whether the peer sent FIN on this stream.
+    pub(crate) fn read_fin(&self) -> bool {
+        self.read_fin.load(Ordering::Acquire)
     }
 }
