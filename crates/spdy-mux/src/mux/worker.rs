@@ -113,9 +113,12 @@ impl StreamState {
     }
 
     /// Remote FIN: close the data sender so the consumer reads EOF, after
-    /// any held payloads.
+    /// any held payloads. The FIN is marked on the window right before the
+    /// sender drops, so a transport break that loses held payloads still
+    /// reads as `BrokenPipe`.
     fn half_close(&mut self) {
         if self.held.is_empty() {
+            self.send_window.mark_read_fin();
             self.data_tx = None;
         } else {
             self.fin_after_held = true;
@@ -161,7 +164,7 @@ fn poll_release_held(
         }
         if state.fin_after_held && state.held.is_empty() {
             state.fin_after_held = false;
-            state.data_tx = None;
+            state.half_close();
             progressed = true;
         }
     }
