@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use bytes::Bytes;
 use tokio::sync::{
     mpsc,
     oneshot,
@@ -11,6 +10,10 @@ use tokio_util::sync::CancellationToken;
 use super::commands::{
     MuxCommand,
     StreamRegistration,
+};
+use super::inbound::{
+    InboundTx,
+    SendError,
 };
 use super::window::SendWindow;
 use super::{
@@ -23,12 +26,9 @@ use crate::error::Error;
 
 /// Per-stream state owned exclusively by one frame worker.
 pub(super) struct StreamState {
-    /// Data sender. `None` after remote FIN (half-close).
-    data_tx: Option<mpsc::Sender<Bytes>>,
+    /// Inbound queue sender. `None` after remote FIN (half-close).
+    data_tx: Option<InboundTx>,
     send_window: Arc<SendWindow>,
-    /// Bytes delivered to the per-stream channel since the last
-    /// WINDOW_UPDATE was sent.
-    consumed_since_update: u64,
 }
 
 /// Owns a shard of streams partitioned by `stream_id % FRAME_WORKERS`.
@@ -36,12 +36,11 @@ pub(super) struct StreamState {
 ///
 /// Drains `close_reg_rx` (close registrations) before `reg_rx` (open
 /// registrations) so teardown is never blocked by a burst of opens.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_frame_worker(
     worker_id: usize, mut frame_rx: mpsc::Receiver<Frame>,
     mut reg_rx: mpsc::Receiver<StreamRegistration>,
     mut close_reg_rx: mpsc::Receiver<StreamRegistration>, control_tx: mpsc::Sender<MuxCommand>,
-    window_tx: mpsc::Sender<MuxCommand>, cancel: CancellationToken, initial_window_size: u32,
+    cancel: CancellationToken,
 ) {
     let mut streams: HashMap<u32, StreamState> = HashMap::new();
     let mut pending_replies: HashMap<u32, oneshot::Sender<Result<(), Error>>> = HashMap::new();
@@ -72,8 +71,7 @@ pub(super) async fn run_frame_worker(
             },
             frame = frame_rx.recv() => match frame {
                 Some(f) => dispatch_frame_in_worker(
-                    f, &mut streams, &mut pending_replies,
-                    &control_tx, &window_tx, initial_window_size,
+                    f, &mut streams, &mut pending_replies, &control_tx,
                 ),
                 None => break,
             },
@@ -104,8 +102,7 @@ pub(super) async fn run_frame_worker(
 pub(super) fn dispatch_frame_in_worker(
     frame: Frame, streams: &mut HashMap<u32, StreamState>,
     pending_replies: &mut HashMap<u32, oneshot::Sender<Result<(), Error>>>,
-    cmd_tx: &mpsc::Sender<MuxCommand>, window_tx: &mpsc::Sender<MuxCommand>,
-    initial_window_size: u32,
+    cmd_tx: &mpsc::Sender<MuxCommand>,
 ) {
     match frame {
         Frame::Data {
@@ -114,55 +111,26 @@ pub(super) fn dispatch_frame_in_worker(
             fin,
         } => {
             if !payload.is_empty() {
-                let payload_len = payload.len() as u64;
-
                 // session-level recv window is tracked by the reader (not
                 // here).
                 let mut remove = false;
 
                 if let Some(state) = streams.get_mut(&stream_id) {
-                    // Only send data if the data_tx is still open (not
+                    // Only queue data if the data_tx is still open (not
                     // half-closed)
-                    if let Some(ref data_tx) = state.data_tx {
-                        match data_tx.try_send(payload) {
-                            Ok(()) => {
-                                // track consumed bytes since last per-stream
-                                // WINDOW_UPDATE.
-                                state.consumed_since_update += payload_len;
-                                if state.consumed_since_update >= (initial_window_size / 2) as u64 {
-                                    let delta = state.consumed_since_update as u32;
-                                    // only reset on success; if the channel is
-                                    // full,
-                                    // accumulate and retry on the next DATA
-                                    // frame.
-                                    if window_tx
-                                        .try_send(MuxCommand::EncodeWindowUpdate {
-                                            stream_id,
-                                            delta,
-                                        })
-                                        .is_ok()
-                                    {
-                                        state.consumed_since_update = 0;
-                                    }
-                                }
-                            }
-                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                // on buffer-full: do NOT send RST_STREAM. Stop
-                                // draining frame_rx
-                                // instead; the reader backs up, TCP
-                                // applies backpressure to the peer, the peer
-                                // slows down. The frame
-                                // is "lost" for this try, but the per-stream
-                                // recv window is not
-                                // replenished (no WINDOW_UPDATE),
-                                // so the peer naturally pauses sending to this
-                                // stream.
-                                tracing::debug!(
+                    if let Some(data_tx) = &state.data_tx {
+                        // the queue never drops a payload: the window bounds
+                        // it, and the reader grants credit as it consumes.
+                        match data_tx.send(payload) {
+                            Ok(()) => {}
+                            Err(SendError::Overrun) => {
+                                tracing::warn!(
                                     stream_id,
-                                    "SPDY stream buffer full, applying backpressure (not RST)"
+                                    "SPDY peer overran the stream window, sending RST_STREAM"
                                 );
+                                remove = true;
                             }
-                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                            Err(SendError::Closed) => {
                                 remove = true;
                             }
                         }
@@ -187,7 +155,9 @@ pub(super) fn dispatch_frame_in_worker(
                 }
 
                 if remove {
-                    streams.remove(&stream_id);
+                    if let Some(state) = streams.remove(&stream_id) {
+                        state.send_window.close();
+                    }
                     let _ = cmd_tx.try_send(MuxCommand::CloseStream {
                         stream_id,
                         status: RST_STATUS_FLOW_CONTROL,
@@ -277,12 +247,12 @@ pub(super) fn apply_registration(
             reply_tx,
             send_window,
         } => {
+            data_tx.bind(stream_id);
             streams.insert(
                 stream_id,
                 StreamState {
                     data_tx: Some(data_tx),
                     send_window,
-                    consumed_since_update: 0,
                 },
             );
             pending_replies.insert(stream_id, reply_tx);

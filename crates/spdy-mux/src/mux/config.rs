@@ -7,7 +7,10 @@ use std::time::Duration;
 pub struct MuxConfig {
     /// Number of parallel WebSocket connections per session
     pub pool_size: usize,
-    /// Initial per-stream send/recv window size (bytes).
+    /// Initial per-stream send/recv window size (bytes). The receive window
+    /// also bounds each stream's inbound queue: the multiplexer never drops
+    /// a payload, and grants WINDOW_UPDATE credit only as the reader consumes
+    /// bytes. A peer that sends past the window is reset.
     pub initial_window_size: u32,
     /// Maximum concurrent stream *pairs* the SPDY peer
     /// accepts. Exceeding this is a protocol violation.
@@ -43,11 +46,6 @@ pub struct MuxConfig {
     pub idle_timeout: Duration,
     /// Capacity of the dedicated WINDOW_UPDATE channel.
     pub window_buffer_size: usize,
-    /// Per-stream inbound data channel capacity. When full, the worker
-    /// withholds WINDOW_UPDATE for this stream so the peer backs off naturally.
-    pub stream_data_buffer: usize,
-    /// Per-stream inbound error channel capacity.
-    pub stream_error_buffer: usize,
 }
 
 impl Default for MuxConfig {
@@ -68,8 +66,6 @@ impl Default for MuxConfig {
             write_timeout: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(120),
             window_buffer_size: 256,
-            stream_data_buffer: 64,
-            stream_error_buffer: 8,
         }
     }
 }
