@@ -346,9 +346,12 @@ impl Stream {
 impl Unpin for Stream {}
 
 /// Shared `poll_read` logic for channel-backed streams.
+///
+/// `peer_fin` tells a closed channel that followed a FIN (clean EOF) from one
+/// that did not (`BrokenPipe`).
 fn poll_read_channel(
-    rx: &mut InboundRx, read_buf: &mut Option<Bytes>, read_eof: &mut bool, cx: &mut Context<'_>,
-    buf: &mut ReadBuf<'_>,
+    rx: &mut InboundRx, read_buf: &mut Option<Bytes>, read_eof: &mut bool,
+    peer_fin: impl FnOnce() -> bool, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>,
 ) -> Poll<io::Result<()>> {
     if *read_eof {
         return Poll::Ready(Ok(()));
@@ -379,6 +382,9 @@ fn poll_read_channel(
             Poll::Ready(Ok(()))
         }
         Poll::Ready(Ok(None)) => {
+            if !peer_fin() {
+                return Poll::Ready(Err(closed_without_fin()));
+            }
             *read_eof = true;
             Poll::Ready(Ok(()))
         }
@@ -400,9 +406,12 @@ fn consume_channel_buf(rx: &mut InboundRx, read_buf: &mut Option<Bytes>, amt: us
 }
 
 /// Shared `poll_fill_buf` logic for channel-backed streams.
+///
+/// `peer_fin` tells a closed channel that followed a FIN (clean EOF) from one
+/// that did not (`BrokenPipe`).
 fn poll_fill_buf_channel<'a>(
     rx: &'a mut InboundRx, read_buf: &'a mut Option<Bytes>, read_eof: &'a mut bool,
-    cx: &mut Context<'_>,
+    peer_fin: impl FnOnce() -> bool, cx: &mut Context<'_>,
 ) -> Poll<io::Result<&'a [u8]>> {
     loop {
         if read_buf.as_ref().is_some_and(|b| !b.is_empty()) {
@@ -418,6 +427,9 @@ fn poll_fill_buf_channel<'a>(
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Ready(Ok(None)) => {
+                if !peer_fin() {
+                    return Poll::Ready(Err(closed_without_fin()));
+                }
                 *read_eof = true;
                 return Poll::Ready(Ok(&[]));
             }
@@ -458,6 +470,15 @@ fn poll_shutdown_opened(
 
 fn broken_pipe() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "mux closed")
+}
+
+/// The stream's channel closed without a FIN: the peer reset it, or the mux
+/// died. Reporting it as EOF would make a cut response look complete.
+fn closed_without_fin() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "stream closed without FIN (reset or transport closed)",
+    )
 }
 
 /// Build a complete SPDY DATA frame in a single allocation and send it as a
@@ -652,8 +673,16 @@ impl AsyncRead for Stream {
                 data_rx,
                 read_buf,
                 read_eof,
+                send_window,
                 ..
-            } => poll_read_channel(data_rx, read_buf, read_eof, cx, buf),
+            } => poll_read_channel(
+                data_rx,
+                read_buf,
+                read_eof,
+                || send_window.read_fin(),
+                cx,
+                buf,
+            ),
             StreamState::Unopened { .. } | StreamState::Transitioning => unreachable!(),
         }
     }
@@ -670,8 +699,9 @@ impl AsyncBufRead for Stream {
                 data_rx,
                 read_buf,
                 read_eof,
+                send_window,
                 ..
-            } => poll_fill_buf_channel(data_rx, read_buf, read_eof, cx),
+            } => poll_fill_buf_channel(data_rx, read_buf, read_eof, || send_window.read_fin(), cx),
             StreamState::Unopened { .. } | StreamState::Transitioning => unreachable!(),
         }
     }
@@ -824,6 +854,15 @@ fn ensure_shared_open(shared: &parking_lot::Mutex<SharedSplitState>) -> io::Resu
     Ok(())
 }
 
+/// Whether the peer half-closed the data stream with FIN. Only meaningful
+/// once the stream is opened, which every read guarantees before polling.
+fn shared_peer_fin(shared: &parking_lot::Mutex<SharedSplitState>) -> bool {
+    match &*shared.lock() {
+        SharedSplitState::Opened(o) => o.send_window.read_fin(),
+        SharedSplitState::Unopened(_) | SharedSplitState::Transitioning => unreachable!(),
+    }
+}
+
 /// Data half of a split SPDY stream: AsyncRead (from pod) + AsyncWrite (to
 /// pod). Lazy open fires on the first real read, non-empty write, or
 /// shutdown through this half.
@@ -852,6 +891,7 @@ impl AsyncRead for DataStream {
             &mut this.data_rx,
             &mut this.read_buf,
             &mut this.read_eof,
+            || shared_peer_fin(&this.shared),
             cx,
             buf,
         )
@@ -868,6 +908,7 @@ impl AsyncBufRead for DataStream {
             &mut this.data_rx,
             &mut this.read_buf,
             &mut this.read_eof,
+            || shared_peer_fin(&this.shared),
             cx,
         )
     }
@@ -955,6 +996,7 @@ impl AsyncRead for ErrorStream {
             &mut this.error_rx,
             &mut this.error_buf,
             &mut this.error_eof,
+            || true,
             cx,
             buf,
         )
@@ -1088,6 +1130,53 @@ mod tests {
                 cmds: cmd_tx,
             },
         )
+    }
+
+    #[tokio::test]
+    async fn silent_peer_closes_the_session_after_ping_timeout() {
+        let (client, server) = tokio::io::duplex(256 * 1024);
+        let (ws_write, ws_read) = split_raw_spdy(client);
+        // answers the handshake PING, then reads and never replies again
+        tokio::spawn(async move {
+            let (mut read_half, mut write_half) = tokio::io::split(server);
+            let mut codec = SpdyCodec::with_max_frame_size(TEST_MAX_FRAME);
+            let mut buf = BytesMut::with_capacity(16 * 1024);
+            let mut chunk = [0u8; 4096];
+            let mut answered_first_ping = false;
+            loop {
+                let n = match read_half.read(&mut chunk).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                };
+                buf.extend_from_slice(&chunk[..n]);
+                while let Ok(Some(frame)) = codec.decode_frame(&mut buf) {
+                    if let Frame::Ping { id } = frame {
+                        if !answered_first_ping {
+                            answered_first_ping = true;
+                            let pong = codec.encode_ping(id);
+                            let _ = write_half.write_all(&pong).await;
+                        }
+                    }
+                }
+            }
+        });
+        let config = MuxConfig {
+            idle_timeout: Duration::from_millis(200),
+            ping_timeout: Duration::from_millis(200),
+            ping_interval: Duration::from_secs(3600),
+            write_timeout: TEST_TIMEOUT,
+            ..MuxConfig::default()
+        };
+        let mux = MuxHandle::spawn(ws_write, ws_read, CancellationToken::new(), config)
+            .await
+            .expect("mux handshake");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !mux.is_closed() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("session still open 2s after the idle probe went unanswered");
     }
 
     #[tokio::test]
@@ -1872,5 +1961,109 @@ mod tests {
             3 * 2048,
             "data queued before the overrun is still delivered"
         );
+    }
+
+    #[tokio::test]
+    async fn transport_break_mid_response_reads_broken_pipe() {
+        let (mux, mut peer) = spawn_test_peer(test_config()).await;
+        let mut stream = mux
+            .open_stream_pair(vec![], vec![])
+            .expect("reserve stream pair");
+        let mut first = [0u8; 16];
+        let peer_fut = async {
+            let _error_id = peer.recv_syn_stream().await;
+            let data_id = peer.recv_syn_stream().await;
+            let _ = peer.recv().await;
+            peer.send_data(data_id, b"partial", false);
+        };
+        let (read, ()) = tokio::join!(stream.read(&mut first), peer_fut);
+        assert_eq!(&first[..read.unwrap()], b"partial");
+
+        drop(peer);
+        let result = tokio::time::timeout(TEST_TIMEOUT, async {
+            let mut rest = Vec::new();
+            stream.read_to_end(&mut rest).await.map(|_| rest)
+        })
+        .await
+        .expect("read_to_end timed out");
+        assert!(mux.is_closed());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
+    async fn transport_break_mid_response_reads_broken_pipe_on_split_data_stream() {
+        let (mux, mut peer) = spawn_test_peer(test_config()).await;
+        let (mut data, _errors) = mux.open_stream_pair(vec![], vec![]).unwrap().split();
+        let mut first = [0u8; 16];
+        let peer_fut = async {
+            let _error_id = peer.recv_syn_stream().await;
+            let data_id = peer.recv_syn_stream().await;
+            let _ = peer.recv().await;
+            peer.send_data(data_id, b"partial", false);
+        };
+        let (read, ()) = tokio::join!(data.read(&mut first), peer_fut);
+        assert_eq!(&first[..read.unwrap()], b"partial");
+
+        drop(peer);
+        let result = tokio::time::timeout(TEST_TIMEOUT, data.fill_buf())
+            .await
+            .expect("fill_buf timed out");
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
+    async fn fin_before_transport_break_still_reads_clean_eof() {
+        let (mux, mut peer) = spawn_test_peer(test_config()).await;
+        let mut stream = mux
+            .open_stream_pair(vec![], vec![])
+            .expect("reserve stream pair");
+        let mut first = [0u8; 16];
+        let peer_fut = async {
+            let _error_id = peer.recv_syn_stream().await;
+            let data_id = peer.recv_syn_stream().await;
+            let _ = peer.recv().await;
+            peer.send_data(data_id, b"complete", true);
+        };
+        let (read, ()) = tokio::join!(stream.read(&mut first), peer_fut);
+        assert_eq!(&first[..read.unwrap()], b"complete");
+
+        drop(peer);
+        assert!(
+            wait_until(|| mux.is_closed(), TEST_TIMEOUT).await,
+            "mux must observe the transport break"
+        );
+        let mut rest = Vec::new();
+        let n = tokio::time::timeout(TEST_TIMEOUT, stream.read_to_end(&mut rest))
+            .await
+            .expect("read_to_end timed out")
+            .expect("a FIN received before the break is a clean EOF");
+        assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn burst_in_one_transport_read_keeps_every_frame() {
+        let (mux, mut peer) = spawn_test_peer(test_config()).await;
+        let (mut stream, data_id) = open_by_reading_greeting(&mux, &mut peer).await;
+
+        // more frames than `worker_queue_size`, delivered in one transport
+        // write
+        let codec = SpdyCodec::with_max_frame_size(TEST_MAX_FRAME);
+        let frames = test_config().worker_queue_size * 2 + 44;
+        let mut wire = Vec::new();
+        let mut expected = Vec::new();
+        for i in 0..frames {
+            let chunk = [(i % 251) as u8; 10];
+            wire.extend_from_slice(&codec.encode_data(data_id, &chunk, i == frames - 1));
+            expected.extend_from_slice(&chunk);
+        }
+        peer.cmds.send(wire).expect("peer task still running");
+
+        let mut rest = Vec::new();
+        tokio::time::timeout(TEST_TIMEOUT, stream.read_to_end(&mut rest))
+            .await
+            .expect("read must finish")
+            .expect("read must end cleanly");
+        assert_eq!(rest.len(), expected.len(), "stream was truncated");
+        assert_eq!(rest, expected);
     }
 }
