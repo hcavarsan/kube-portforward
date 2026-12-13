@@ -44,7 +44,9 @@ use crate::mux::{
 /// preserving the pre-opened spare-stream throughput optimization.
 ///
 /// Implements `AsyncRead + AsyncWrite` on the data half. The error half is
-/// available via `split()`.
+/// available via `split()`. Without a split, a read that reaches the data
+/// half's EOF waits for the error half to close and fails with the peer's
+/// error message when it sent one.
 pub struct Stream {
     state: StreamState,
 }
@@ -79,6 +81,9 @@ enum StreamState {
         max_frame_size: u32,
         read_buf: Option<Bytes>,
         read_eof: bool,
+        /// Bytes received on the error stream, reported once the data half
+        /// reaches EOF.
+        error_msg: Vec<u8>,
         graceful_shutdown: Arc<AtomicBool>,
         guard: StreamGuard,
     },
@@ -307,6 +312,7 @@ impl Stream {
                 max_frame_size,
                 read_buf,
                 read_eof,
+                error_msg,
                 graceful_shutdown,
                 guard,
             } => {
@@ -328,7 +334,7 @@ impl Stream {
                     },
                     ErrorStream {
                         error_rx,
-                        error_buf: None,
+                        error_buf: (!error_msg.is_empty()).then(|| Bytes::from(error_msg)),
                         error_eof: false,
                         shared,
                     },
@@ -385,6 +391,26 @@ fn poll_read_channel(
             Poll::Ready(Ok(()))
         }
         Poll::Pending => Poll::Pending,
+    }
+}
+
+/// Drain the error stream of an unsplit `Stream` once its data half hit
+/// EOF. Waits for the error stream to close, then returns the peer's error
+/// message (kubelet: "error forwarding port ...") if it sent one, so a failed
+/// forward is not read as an empty response.
+fn poll_error_after_eof(
+    error_rx: &mut mpsc::Receiver<Bytes>, error_msg: &mut Vec<u8>, cx: &mut Context<'_>,
+) -> Poll<io::Result<()>> {
+    loop {
+        match error_rx.poll_recv(cx) {
+            Poll::Ready(Some(b)) => error_msg.extend_from_slice(&b),
+            Poll::Ready(None) if error_msg.is_empty() => return Poll::Ready(Ok(())),
+            Poll::Ready(None) => {
+                let msg = String::from_utf8_lossy(&std::mem::take(error_msg)).into_owned();
+                return Poll::Ready(Err(io::Error::other(msg)));
+            }
+            Poll::Pending => return Poll::Pending,
+        }
     }
 }
 
@@ -622,6 +648,7 @@ fn finish_unopened_stream(this: &mut Stream, parts: OpenedStreamParts) {
         max_frame_size,
         read_buf,
         read_eof,
+        error_msg: Vec::new(),
         graceful_shutdown,
         guard,
     };
@@ -664,18 +691,27 @@ impl AsyncRead for Stream {
         match &mut this.state {
             StreamState::Opened {
                 data_rx,
+                error_rx,
                 read_buf,
                 read_eof,
+                error_msg,
                 send_window,
                 ..
-            } => poll_read_channel(
-                data_rx,
-                read_buf,
-                read_eof,
-                || send_window.read_fin(),
-                cx,
-                buf,
-            ),
+            } => {
+                let filled = buf.filled().len();
+                let res = poll_read_channel(
+                    data_rx,
+                    read_buf,
+                    read_eof,
+                    || send_window.read_fin(),
+                    cx,
+                    buf,
+                );
+                if matches!(res, Poll::Ready(Ok(()))) && *read_eof && buf.filled().len() == filled {
+                    return poll_error_after_eof(error_rx, error_msg, cx);
+                }
+                res
+            }
             StreamState::Unopened { .. } | StreamState::Transitioning => unreachable!(),
         }
     }
@@ -690,11 +726,25 @@ impl AsyncBufRead for Stream {
         match &mut this.state {
             StreamState::Opened {
                 data_rx,
+                error_rx,
                 read_buf,
                 read_eof,
+                error_msg,
                 send_window,
                 ..
-            } => poll_fill_buf_channel(data_rx, read_buf, read_eof, || send_window.read_fin(), cx),
+            } => {
+                match poll_fill_buf_channel(
+                    data_rx,
+                    read_buf,
+                    read_eof,
+                    || send_window.read_fin(),
+                    cx,
+                ) {
+                    Poll::Ready(Ok([])) => {}
+                    other => return other,
+                }
+                poll_error_after_eof(error_rx, error_msg, cx).map_ok(|()| &[][..])
+            }
             StreamState::Unopened { .. } | StreamState::Transitioning => unreachable!(),
         }
     }
@@ -1234,6 +1284,91 @@ mod tests {
         assert_eq!(data, b"greeting");
     }
 
+    /// Kubelet failure path: error message + FIN on the error stream, then an
+    /// empty DATA+FIN on the data stream.
+    async fn open_and_fail_forward(
+        peer: &mut TestPeer, stream: &mut Stream, error_payload: &'static [u8],
+    ) {
+        let peer_fut = async {
+            let error_id = peer.recv_syn_stream().await;
+            let data_id = peer.recv_syn_stream().await;
+            peer.send_data(error_id, error_payload, true);
+            peer.send_data(data_id, b"", true);
+        };
+        let (write, ()) = tokio::time::timeout(TEST_TIMEOUT, async {
+            tokio::join!(stream.write_all(b"GET / HTTP/1.1\r\n\r\n"), peer_fut)
+        })
+        .await
+        .expect("open timed out");
+        write.expect("write failed");
+    }
+
+    const FORWARD_ERR: &[u8] = b"error forwarding port 8080: connection refused";
+
+    #[tokio::test]
+    async fn unsplit_read_reports_error_stream_message() {
+        let (mux, mut peer) = spawn_test_peer(test_config()).await;
+        let mut stream = mux.open_stream_pair(vec![], vec![]).expect("reserve");
+        open_and_fail_forward(&mut peer, &mut stream, FORWARD_ERR).await;
+
+        let mut out = Vec::new();
+        let err = tokio::time::timeout(TEST_TIMEOUT, stream.read_to_end(&mut out))
+            .await
+            .expect("read timed out")
+            .expect_err("failed forward read as clean eof");
+        assert_eq!(out, b"");
+        assert!(err.to_string().contains("connection refused"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn unsplit_fill_buf_reports_error_stream_message() {
+        let (mux, mut peer) = spawn_test_peer(test_config()).await;
+        let mut stream = mux.open_stream_pair(vec![], vec![]).expect("reserve");
+        open_and_fail_forward(&mut peer, &mut stream, FORWARD_ERR).await;
+
+        let err = tokio::time::timeout(TEST_TIMEOUT, stream.fill_buf())
+            .await
+            .expect("fill_buf timed out")
+            .expect_err("failed forward read as clean eof");
+        assert!(
+            err.to_string().contains("error forwarding port 8080"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unsplit_read_is_clean_eof_when_error_stream_empty() {
+        let (mux, mut peer) = spawn_test_peer(test_config()).await;
+        let mut stream = mux.open_stream_pair(vec![], vec![]).expect("reserve");
+        open_and_fail_forward(&mut peer, &mut stream, b"").await;
+
+        let mut out = Vec::new();
+        let n = tokio::time::timeout(TEST_TIMEOUT, stream.read_to_end(&mut out))
+            .await
+            .expect("read timed out")
+            .expect("empty error stream must read as clean eof");
+        assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn split_data_stream_still_reads_clean_eof_with_error_message() {
+        let (mux, mut peer) = spawn_test_peer(test_config()).await;
+        let mut stream = mux.open_stream_pair(vec![], vec![]).expect("reserve");
+        open_and_fail_forward(&mut peer, &mut stream, FORWARD_ERR).await;
+        let (mut data, mut error) = stream.split();
+
+        let mut out = Vec::new();
+        let mut msg = Vec::new();
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            data.read_to_end(&mut out).await.expect("split data read");
+            error.read_to_end(&mut msg).await.expect("split error read");
+        })
+        .await
+        .expect("split reads timed out");
+        assert_eq!(out, b"");
+        assert_eq!(msg, FORWARD_ERR);
+    }
+
     #[tokio::test]
     async fn server_first_read_wakes_split_data_stream() {
         let (mux, mut peer) = spawn_test_peer(test_config()).await;
@@ -1723,6 +1858,7 @@ mod tests {
                 }
             }
             assert_eq!(received, request);
+            peer.send_data(error_id, b"", true);
             peer.send_data(data_id, &reply, true);
         };
         tokio::time::timeout(TEST_TIMEOUT, async {
@@ -1778,6 +1914,7 @@ mod tests {
                 }
                 frame => panic!("expected empty DATA+FIN for data_id, got {frame:?}"),
             }
+            peer.send_data(error_id, b"", true);
             peer.send_data(data_id, &reply, true);
         };
         tokio::time::timeout(TEST_TIMEOUT, async {
@@ -1923,9 +2060,10 @@ mod tests {
             .expect("reserve stream pair");
         let mut first = [0u8; 16];
         let peer_fut = async {
-            let _error_id = peer.recv_syn_stream().await;
+            let error_id = peer.recv_syn_stream().await;
             let data_id = peer.recv_syn_stream().await;
             let _ = peer.recv().await;
+            peer.send_data(error_id, b"", true);
             peer.send_data(data_id, b"start", false);
             data_id
         };
@@ -1965,10 +2103,10 @@ mod tests {
             .open_stream_pair(vec![], vec![])
             .expect("reserve stream pair");
         stream.write_all(b"x").await.expect("open stream");
-        let _error_id = peer.recv_syn_stream().await;
+        let error_id = peer.recv_syn_stream().await;
         let data_id = peer.recv_syn_stream().await;
         let codec = SpdyCodec::with_max_frame_size(TEST_MAX_FRAME);
-        let mut wire = Vec::new();
+        let mut wire = codec.encode_data(error_id, b"", true);
         let mut expected = Vec::new();
         for i in 0..frames {
             let chunk = vec![(i % 251) as u8; chunk_len];
