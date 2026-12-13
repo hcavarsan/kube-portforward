@@ -2131,6 +2131,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn peer_rst_stream_fails_the_next_write_with_broken_pipe() {
+        let (mux, mut peer) = spawn_test_peer(test_config()).await;
+        let mut stream = mux
+            .open_stream_pair(vec![], vec![])
+            .expect("reserve stream pair");
+        let peer_fut = async {
+            let _error_id = peer.recv_syn_stream().await;
+            let data_id = peer.recv_syn_stream().await;
+            let _ = peer.recv().await;
+            data_id
+        };
+        let (written, data_id) = tokio::join!(stream.write(b"before"), peer_fut);
+        assert_eq!(written.expect("write before the reset"), 6);
+
+        let codec = SpdyCodec::with_max_frame_size(TEST_MAX_FRAME);
+        peer.send_control(codec.encode_rst_stream(data_id, 5));
+        // the reset is handled by a worker task, so retry until it lands
+        let err = tokio::time::timeout(TEST_TIMEOUT, async {
+            loop {
+                match stream.write(b"after").await {
+                    Ok(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                    Err(err) => return err,
+                }
+            }
+        })
+        .await
+        .expect("writes kept succeeding after the peer reset the stream");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
     async fn fin_before_transport_break_still_reads_clean_eof() {
         let (mux, mut peer) = spawn_test_peer(test_config()).await;
         let mut stream = mux
