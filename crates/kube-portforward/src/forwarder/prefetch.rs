@@ -143,3 +143,105 @@ async fn prune_once(sessions: &Arc<TokioRwLock<SessionPool>>, idle_age: Duration
         pooled.session.cancellation_token().cancel();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::forwarder::pool::fake_session;
+
+    async fn pool_of(sessions: &[Arc<Session>]) -> Arc<TokioRwLock<SessionPool>> {
+        let mut pool = SessionPool::new();
+        for session in sessions {
+            pool.entries.push(PooledSession {
+                session: Arc::clone(session),
+                created_at: Instant::now(),
+            });
+        }
+        pool.refresh_snapshot();
+        Arc::new(TokioRwLock::new(pool))
+    }
+
+    fn pooled(pool: &SessionPool, session: &Arc<Session>) -> bool {
+        pool.entries
+            .iter()
+            .any(|e| Arc::ptr_eq(&e.session, session))
+    }
+
+    #[tokio::test]
+    async fn prune_drops_only_cancelled_sessions() {
+        let dead = fake_session(8080).await;
+        let live = fake_session(8080).await;
+        let extra = fake_session(8080).await;
+        let sessions = pool_of(&[Arc::clone(&dead), Arc::clone(&live), Arc::clone(&extra)]).await;
+        dead.cancellation_token().cancel();
+
+        prune_once(&sessions, Duration::from_secs(3600)).await;
+
+        let pool = sessions.read().await;
+        assert!(
+            !pooled(&pool, &dead),
+            "a cancelled session must leave the pool"
+        );
+        assert!(
+            pooled(&pool, &live) && pooled(&pool, &extra),
+            "fresh live sessions must stay"
+        );
+        assert!(!live.cancellation_token().is_cancelled());
+        assert!(!extra.cancellation_token().is_cancelled());
+        drop(pool);
+        live.cancellation_token().cancel();
+        extra.cancellation_token().cancel();
+    }
+
+    #[tokio::test]
+    async fn prune_drops_idle_sessions_and_cancels_them_but_keeps_one() {
+        let a = fake_session(8080).await;
+        let b = fake_session(8080).await;
+        let sessions = pool_of(&[Arc::clone(&a), Arc::clone(&b)]).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        prune_once(&sessions, Duration::ZERO).await;
+
+        let pool = sessions.read().await;
+        assert_eq!(
+            pool.entries.len(),
+            1,
+            "the last session must never be pruned"
+        );
+        let kept = Arc::clone(&pool.entries[0].session);
+        drop(pool);
+        let gone = if Arc::ptr_eq(&kept, &a) { &b } else { &a };
+        assert!(
+            gone.cancellation_token().is_cancelled(),
+            "a pruned session must be cancelled"
+        );
+        assert!(!kept.cancellation_token().is_cancelled());
+        kept.cancellation_token().cancel();
+    }
+
+    #[tokio::test]
+    async fn prune_keeps_a_session_in_use_whatever_its_age() {
+        let busy = fake_session(8080).await;
+        let idle = fake_session(8080).await;
+        let spare = fake_session(8080).await;
+        let _stream = tokio::time::timeout(Duration::from_secs(5), busy.connect())
+            .await
+            .expect("stream opens on the loopback peer")
+            .expect("stream opens");
+        assert!(busy.in_use() > 0);
+        let sessions = pool_of(&[Arc::clone(&busy), Arc::clone(&idle), Arc::clone(&spare)]).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        prune_once(&sessions, Duration::ZERO).await;
+
+        let pool = sessions.read().await;
+        assert!(
+            pooled(&pool, &busy),
+            "a session carrying a stream must not be pruned"
+        );
+        assert_eq!(pool.entries.len(), 1);
+        drop(pool);
+        assert!(!busy.cancellation_token().is_cancelled());
+        busy.cancellation_token().cancel();
+    }
+}
