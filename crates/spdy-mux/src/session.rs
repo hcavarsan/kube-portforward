@@ -462,6 +462,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn server_ping_with_even_id_is_echoed() {
+        let (client_io, peer_io) = tokio::io::duplex(TEST_DUPLEX_BUF);
+        let (got_tx, got_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut peer_read, mut peer_write) = tokio::io::split(peer_io);
+            let mut codec = SpdyCodec::with_max_frame_size(1024 * 1024);
+            peer_write.write_all(&codec.encode_ping(1)).await.unwrap();
+            peer_write.write_all(&codec.encode_ping(2)).await.unwrap();
+            peer_write.flush().await.unwrap();
+            let mut buf = bytes::BytesMut::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                while let Some(frame) = codec.decode_frame(&mut buf).expect("decode error") {
+                    if matches!(frame, crate::codec::Frame::Ping { id: 2 }) {
+                        let _ = got_tx.send(());
+                        return;
+                    }
+                }
+                match peer_read.read(&mut chunk).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+        });
+
+        let parent = CancellationToken::new();
+        let _session = Session::with_config(
+            vec![split_raw_spdy(client_io)],
+            parent,
+            MuxConfig::default(),
+        )
+        .await
+        .expect("the peer should complete the initial PING handshake");
+
+        tokio::time::timeout(Duration::from_secs(2), got_rx)
+            .await
+            .expect("no PING reply with id 2 within 2s")
+            .expect("peer stopped before reading the PING reply");
+    }
+
+    #[tokio::test]
     async fn parent_cancellation_closes_all_children() {
         let parent = CancellationToken::new();
         let (conn_a, _keep_a) = healthy_connection();
