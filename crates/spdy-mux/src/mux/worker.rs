@@ -1,5 +1,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{
+    AtomicU64,
+    Ordering,
+};
 
 use bytes::Bytes;
 use tokio::sync::{
@@ -29,6 +33,60 @@ pub(super) struct StreamState {
     /// Bytes delivered to the per-stream channel since the last
     /// WINDOW_UPDATE was sent.
     consumed_since_update: u64,
+    /// Set once the data channel was found full. From then on every payload
+    /// goes through the overflow queue, so ordering is kept.
+    overflow: Option<Overflow>,
+}
+
+/// Queue in front of a full per-stream data channel. A spawned forwarder
+/// moves its payloads into the channel as the consumer reads, and sends the
+/// per-stream WINDOW_UPDATEs for them.
+struct Overflow {
+    tx: mpsc::UnboundedSender<Bytes>,
+    /// Bytes queued and not yet in the data channel. Bounded by the
+    /// per-stream recv window: those bytes were never acknowledged.
+    pending: Arc<AtomicU64>,
+}
+
+impl Overflow {
+    fn spawn(
+        stream_id: u32, data_tx: mpsc::Sender<Bytes>, window_tx: mpsc::Sender<MuxCommand>,
+        initial_window_size: u32,
+    ) -> Self {
+        let (tx, mut rx) = mpsc::unbounded_channel::<Bytes>();
+        let pending = Arc::new(AtomicU64::new(0));
+        let forwarder_pending = Arc::clone(&pending);
+        tokio::spawn(async move {
+            let mut consumed: u64 = 0;
+            while let Some(payload) = rx.recv().await {
+                let len = payload.len() as u64;
+                if data_tx.send(payload).await.is_err() {
+                    return;
+                }
+                forwarder_pending.fetch_sub(len, Ordering::AcqRel);
+                consumed += len;
+                if consumed >= u64::from(initial_window_size / 2)
+                    && window_tx
+                        .try_send(MuxCommand::EncodeWindowUpdate {
+                            stream_id,
+                            delta: consumed as u32,
+                        })
+                        .is_ok()
+                {
+                    consumed = 0;
+                }
+            }
+        });
+        Self { tx, pending }
+    }
+
+    /// Queues `payload`. Returns `false` when the peer sent more than the
+    /// recv window allows, which is a flow-control violation.
+    fn push(&self, payload: Bytes, initial_window_size: u32) -> bool {
+        let len = payload.len() as u64;
+        let pending = self.pending.fetch_add(len, Ordering::AcqRel) + len;
+        pending <= u64::from(initial_window_size) && self.tx.send(payload).is_ok()
+    }
 }
 
 /// Owns a shard of streams partitioned by `stream_id % FRAME_WORKERS`.
@@ -123,7 +181,9 @@ pub(super) fn dispatch_frame_in_worker(
                 if let Some(state) = streams.get_mut(&stream_id) {
                     // Only send data if the data_tx is still open (not
                     // half-closed)
-                    if let Some(ref data_tx) = state.data_tx {
+                    if let Some(overflow) = &state.overflow {
+                        remove = !overflow.push(payload, initial_window_size);
+                    } else if let Some(data_tx) = &state.data_tx {
                         match data_tx.try_send(payload) {
                             Ok(()) => {
                                 // track consumed bytes since last per-stream
@@ -146,21 +206,25 @@ pub(super) fn dispatch_frame_in_worker(
                                     }
                                 }
                             }
-                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                // on buffer-full: do NOT send RST_STREAM. Stop
-                                // draining frame_rx
-                                // instead; the reader backs up, TCP
-                                // applies backpressure to the peer, the peer
-                                // slows down. The frame
-                                // is "lost" for this try, but the per-stream
-                                // recv window is not
-                                // replenished (no WINDOW_UPDATE),
-                                // so the peer naturally pauses sending to this
-                                // stream.
+                            Err(mpsc::error::TrySendError::Full(payload)) => {
+                                // on buffer-full: queue the payload instead of
+                                // dropping it. Queued bytes are only
+                                // acknowledged once the consumer makes room,
+                                // so the peer pauses once the recv window is
+                                // used up, and a peer that goes past it gets
+                                // RST_STREAM.
                                 tracing::debug!(
                                     stream_id,
-                                    "SPDY stream buffer full, applying backpressure (not RST)"
+                                    "SPDY stream buffer full, queueing until the consumer reads"
                                 );
+                                let overflow = Overflow::spawn(
+                                    stream_id,
+                                    data_tx.clone(),
+                                    window_tx.clone(),
+                                    initial_window_size,
+                                );
+                                remove = !overflow.push(payload, initial_window_size);
+                                state.overflow = Some(overflow);
                             }
                             Err(mpsc::error::TrySendError::Closed(_)) => {
                                 remove = true;
@@ -205,6 +269,9 @@ pub(super) fn dispatch_frame_in_worker(
                     tracing::debug!(stream_id, "SPDY DATA FIN received, half-closing read side");
                     state.send_window.mark_read_fin();
                     state.data_tx = None;
+                    // the forwarder delivers what is queued, then drops its
+                    // sender, so the consumer reads every byte before EOF.
+                    state.overflow = None;
                 }
             }
         }
@@ -283,6 +350,7 @@ pub(super) fn apply_registration(
                     data_tx: Some(data_tx),
                     send_window,
                     consumed_since_update: 0,
+                    overflow: None,
                 },
             );
             pending_replies.insert(stream_id, reply_tx);

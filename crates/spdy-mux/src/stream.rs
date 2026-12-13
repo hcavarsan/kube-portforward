@@ -2005,4 +2005,64 @@ mod tests {
         let (_mux, _stream, mut peer, _data_id, sent) = peer_sends_past_half_window().await;
         assert_eq!(recv_window_update(&mut peer, 0).await, sent);
     }
+
+    /// Opens a stream pair, lets the peer answer, then has the peer send
+    /// `frames` DATA frames of `chunk_len` bytes and a FIN while nobody reads.
+    /// Returns the stream and the bytes sent.
+    async fn send_unread_frames(
+        config: MuxConfig, frames: usize, chunk_len: usize,
+    ) -> (Stream, Vec<u8>, MuxHandle, TestPeer) {
+        let (mux, mut peer) = spawn_test_peer(config).await;
+        let mut stream = mux
+            .open_stream_pair(vec![], vec![])
+            .expect("reserve stream pair");
+        stream.write_all(b"x").await.expect("open stream");
+        let _error_id = peer.recv_syn_stream().await;
+        let data_id = peer.recv_syn_stream().await;
+        let codec = SpdyCodec::with_max_frame_size(TEST_MAX_FRAME);
+        let mut wire = Vec::new();
+        let mut expected = Vec::new();
+        for i in 0..frames {
+            let chunk = vec![(i % 251) as u8; chunk_len];
+            wire.extend_from_slice(&codec.encode_data(data_id, &chunk, i == frames - 1));
+            expected.extend_from_slice(&chunk);
+        }
+        peer.cmds.send(wire).expect("peer task still running");
+        // let the worker route every frame before the first read.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        (stream, expected, mux, peer)
+    }
+
+    #[tokio::test]
+    async fn frames_past_the_stream_buffer_are_kept_until_read() {
+        let config = MuxConfig {
+            stream_data_buffer: 4,
+            ..test_config()
+        };
+        let (mut stream, expected, _mux, _peer) = send_unread_frames(config, 100, 1).await;
+        let mut rest = Vec::new();
+        tokio::time::timeout(TEST_TIMEOUT, stream.read_to_end(&mut rest))
+            .await
+            .expect("read must finish")
+            .expect("read must end cleanly");
+        assert_eq!(rest, expected, "stream was truncated or reordered");
+    }
+
+    #[tokio::test]
+    async fn peer_past_the_recv_window_reads_an_error_not_eof() {
+        let config = MuxConfig {
+            stream_data_buffer: 1,
+            initial_window_size: 16,
+            ..test_config()
+        };
+        let (mut stream, _expected, _mux, _peer) = send_unread_frames(config, 10, 4).await;
+        let mut rest = Vec::new();
+        let result = tokio::time::timeout(TEST_TIMEOUT, stream.read_to_end(&mut rest))
+            .await
+            .expect("read must finish");
+        assert!(
+            result.is_err(),
+            "undeliverable data must not read as a clean EOF"
+        );
+    }
 }
