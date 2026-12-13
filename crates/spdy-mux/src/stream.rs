@@ -1093,6 +1093,83 @@ mod tests {
             let frame = codec.encode_data(stream_id, payload, fin);
             self.cmds.send(frame).expect("peer task still running");
         }
+
+        fn send_control(&self, frame: Vec<u8>) {
+            self.cmds.send(frame).expect("peer task still running");
+        }
+    }
+
+    /// Opens a stream with an 8-byte send window, fills it, and returns the
+    /// stream with the data stream id once the peer has seen the bytes.
+    async fn stream_with_exhausted_window() -> (MuxHandle, TestPeer, Stream, u32) {
+        let config = MuxConfig {
+            initial_window_size: 8,
+            ..test_config()
+        };
+        let (mux, mut peer) = spawn_test_peer(config).await;
+        let mut stream = mux
+            .open_stream_pair(vec![], vec![])
+            .expect("reserve stream pair");
+        let peer_fut = async {
+            peer.recv_syn_stream().await;
+            let data_id = peer.recv_syn_stream().await;
+            peer.recv().await; // error stream half-close
+            match peer.recv().await {
+                Frame::Data {
+                    stream_id, payload, ..
+                } => {
+                    assert_eq!(stream_id, data_id);
+                    assert_eq!(&payload[..], b"01234567");
+                }
+                other => panic!("expected DATA, got {other:?}"),
+            }
+            data_id
+        };
+        let (write_result, data_id) = tokio::time::timeout(TEST_TIMEOUT, async {
+            tokio::join!(stream.write_all(b"01234567"), peer_fut)
+        })
+        .await
+        .expect("filling the send window did not complete");
+        write_result.expect("write failed");
+        (mux, peer, stream, data_id)
+    }
+
+    async fn assert_blocked_write_resumes_after(
+        peer: &mut TestPeer, stream: &mut Stream, unblock: Vec<u8>,
+    ) {
+        let mut write = std::pin::pin!(stream.write(b"tail"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut write)
+                .await
+                .is_err(),
+            "write must wait while the send window is empty"
+        );
+        peer.send_control(unblock);
+        let n = tokio::time::timeout(TEST_TIMEOUT, write)
+            .await
+            .expect("blocked write never resumed after the peer opened the window")
+            .expect("write failed");
+        assert_eq!(n, 4);
+        match peer.recv().await {
+            Frame::Data { payload, .. } => assert_eq!(&payload[..], b"tail"),
+            other => panic!("expected DATA, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn window_update_resumes_a_write_blocked_on_the_send_window() {
+        let (_mux, mut peer, mut stream, data_id) = stream_with_exhausted_window().await;
+        let codec = SpdyCodec::with_max_frame_size(TEST_MAX_FRAME);
+        let update = codec.encode_window_update(data_id, 8);
+        assert_blocked_write_resumes_after(&mut peer, &mut stream, update).await;
+    }
+
+    #[tokio::test]
+    async fn settings_initial_window_raise_resumes_a_blocked_write() {
+        let (_mux, mut peer, mut stream, _) = stream_with_exhausted_window().await;
+        let codec = SpdyCodec::with_max_frame_size(TEST_MAX_FRAME);
+        let settings = codec.encode_settings(&[(crate::codec::SETTINGS_INITIAL_WINDOW_SIZE, 16)]);
+        assert_blocked_write_resumes_after(&mut peer, &mut stream, settings).await;
     }
 
     async fn run_test_peer(
