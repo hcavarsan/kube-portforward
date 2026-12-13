@@ -1082,7 +1082,7 @@ mod tests {
                                     }
                                     continue;
                                 }
-                                if matches!(frame, Frame::Settings { .. } | Frame::WindowUpdate { stream_id: 0, .. }) {
+                                if matches!(frame, Frame::Settings { .. }) {
                                     continue;
                                 }
                                 if event_tx.send(frame).is_err() {
@@ -1952,5 +1952,57 @@ mod tests {
             .expect("read must end cleanly");
         assert_eq!(rest.len(), expected.len(), "stream was truncated");
         assert_eq!(rest, expected);
+    }
+
+    /// Opens a stream pair with a small receive window and has the peer send
+    /// one DATA frame larger than half of it on the data stream. Returns the
+    /// peer, the data stream id and the payload size.
+    async fn peer_sends_past_half_window() -> (MuxHandle, Stream, TestPeer, u32, u32) {
+        const WINDOW: u32 = 4096;
+        let config = MuxConfig {
+            initial_window_size: WINDOW,
+            ..test_config()
+        };
+        let (mux, mut peer) = spawn_test_peer(config).await;
+        let mut stream = mux
+            .open_stream_pair(vec![], vec![])
+            .expect("reserve stream pair");
+        let payload = vec![7u8; (WINDOW / 2 + 1000) as usize];
+        let peer_fut = async {
+            let _error_id = peer.recv_syn_stream().await;
+            let data_id = peer.recv_syn_stream().await;
+            let _ = peer.recv().await;
+            peer.send_data(data_id, &payload, false);
+            data_id
+        };
+        let mut buf = vec![0u8; payload.len()];
+        let (read, data_id) = tokio::join!(stream.read_exact(&mut buf), peer_fut);
+        read.expect("read the payload");
+        (mux, stream, peer, data_id, payload.len() as u32)
+    }
+
+    async fn recv_window_update(peer: &mut TestPeer, want_id: u32) -> u32 {
+        loop {
+            if let Frame::WindowUpdate {
+                stream_id,
+                delta_window_size,
+            } = peer.recv().await
+                && stream_id == want_id
+            {
+                return delta_window_size;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_window_update_follows_consumed_data() {
+        let (_mux, _stream, mut peer, data_id, sent) = peer_sends_past_half_window().await;
+        assert_eq!(recv_window_update(&mut peer, data_id).await, sent);
+    }
+
+    #[tokio::test]
+    async fn session_window_update_follows_consumed_data() {
+        let (_mux, _stream, mut peer, _data_id, sent) = peer_sends_past_half_window().await;
+        assert_eq!(recv_window_update(&mut peer, 0).await, sent);
     }
 }
