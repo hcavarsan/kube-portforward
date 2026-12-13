@@ -2191,6 +2191,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn goaway_below_an_open_stream_fails_its_write_and_read() {
+        let (mux, mut peer) = spawn_test_peer(test_config()).await;
+        let mut stream = mux
+            .open_stream_pair(vec![], vec![])
+            .expect("reserve stream pair");
+        let peer_fut = async {
+            let _error_id = peer.recv_syn_stream().await;
+            let _data_id = peer.recv_syn_stream().await;
+            let _ = peer.recv().await;
+        };
+        let (write, ()) = tokio::time::timeout(TEST_TIMEOUT, async {
+            tokio::join!(stream.write_all(b"req"), peer_fut)
+        })
+        .await
+        .expect("open timed out");
+        write.expect("write before GOAWAY failed");
+
+        let codec = SpdyCodec::with_max_frame_size(TEST_MAX_FRAME);
+        peer.send_control(codec.encode_goaway(0, 0));
+        let write_failed = tokio::time::timeout(TEST_TIMEOUT, async {
+            loop {
+                if stream.write_all(b"more").await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            write_failed.is_ok(),
+            "write still succeeds on a stream the peer refused"
+        );
+
+        let mut rest = Vec::new();
+        let read = tokio::time::timeout(TEST_TIMEOUT, stream.read_to_end(&mut rest))
+            .await
+            .expect("read_to_end hung after GOAWAY");
+        assert!(read.is_err(), "refused stream read as clean eof");
+    }
+
+    #[tokio::test]
+    async fn open_after_goaway_fails_without_syn_stream() {
+        let (mux, mut peer) = spawn_test_peer(test_config()).await;
+        let codec = SpdyCodec::with_max_frame_size(TEST_MAX_FRAME);
+        peer.send_control(codec.encode_goaway(0, 0));
+
+        let refused = tokio::time::timeout(TEST_TIMEOUT, async {
+            loop {
+                // opens are lazy: one accepted before GOAWAY lands and dropped
+                // unused sends nothing.
+                if let Err(err) = mux.open_stream_pair(vec![], vec![]) {
+                    break err;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("open still accepted after GOAWAY");
+        assert!(
+            matches!(refused, crate::error::Error::MuxClosed),
+            "{refused:?}"
+        );
+        let sent = tokio::time::timeout(Duration::from_millis(100), peer.events.recv()).await;
+        assert!(
+            !matches!(sent, Ok(Some(Frame::SynStream { .. }))),
+            "SYN_STREAM sent after GOAWAY: {sent:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn burst_in_one_transport_read_keeps_every_frame() {
         let config = MuxConfig {
             stream_data_buffer: 1024,
