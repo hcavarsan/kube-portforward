@@ -127,8 +127,10 @@ impl Session {
     ///
     /// Each `(writer, reader)` pair gets its own `MuxHandle` with independent
     /// reader/writer tasks. All handshakes and initial PING roundtrips
-    /// complete before this method returns. Streams are then distributed
-    /// round-robin across the pool.
+    /// complete before this method returns. Streams are then routed by
+    /// power-of-two-choices on inflight streams x RTT, with round-robin only
+    /// as the fallback when both picks are unavailable; see
+    /// [`Session::open_stream_pair`].
     ///
     /// # Graceful degradation
     ///
