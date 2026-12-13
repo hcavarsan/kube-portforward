@@ -6,7 +6,10 @@ use std::sync::atomic::{
 };
 use std::time::Duration;
 
-use bytes::BytesMut;
+use bytes::{
+    Bytes,
+    BytesMut,
+};
 use tokio::sync::{
     mpsc,
     oneshot,
@@ -150,7 +153,7 @@ pub(super) async fn run_reader<R: WsFrameReader>(parts: ReaderParts<R>, config: 
                             len = payload.len(),
                             "SPDY reader: received WS binary message"
                         );
-                        frame_buf.extend_from_slice(&payload);
+                        append_message(&mut frame_buf, payload);
 
                         let mut should_break = false;
                         while frame_buf.len() >= 8 {
@@ -417,4 +420,73 @@ pub(super) async fn route_frame(frame: Frame, ctx: &mut ReaderContext<'_>) -> Re
         Frame::Unknown => {}
     }
     Ok(())
+}
+
+/// Appends one transport message to the frame buffer. When no partial frame
+/// is pending the message becomes the buffer, which avoids a copy when the
+/// `Bytes` is uniquely owned.
+fn append_message(frame_buf: &mut BytesMut, payload: Bytes) {
+    if frame_buf.is_empty() {
+        *frame_buf = BytesMut::from(payload);
+    } else {
+        frame_buf.extend_from_slice(&payload);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::SpdyCodec;
+
+    fn decode_all(codec: &mut SpdyCodec, buf: &mut BytesMut) -> Vec<(u32, Vec<u8>)> {
+        let mut out = Vec::new();
+        while let Some(frame) = codec.decode_frame(buf).expect("decode error") {
+            match frame {
+                Frame::Data {
+                    stream_id, payload, ..
+                } => out.push((stream_id, payload.to_vec())),
+                _ => panic!("expected Data frame"),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn append_message_reassembles_split_and_batched_frames() {
+        let mut codec = SpdyCodec::with_max_frame_size(16_384);
+        let a = codec.encode_data(1, b"first payload", false);
+        let b = codec.encode_data(3, b"second", false);
+        let c = codec.encode_data(5, b"third one", true);
+
+        let mut frame_buf = BytesMut::new();
+        let mut got = Vec::new();
+
+        // one frame split across two messages
+        let (head, tail) = a.split_at(11);
+        append_message(&mut frame_buf, Bytes::copy_from_slice(head));
+        got.extend(decode_all(&mut codec, &mut frame_buf));
+        assert_eq!(got, Vec::new());
+        append_message(&mut frame_buf, Bytes::copy_from_slice(tail));
+        got.extend(decode_all(&mut codec, &mut frame_buf));
+
+        // several frames in one message, ending with a partial one
+        let mut batch = b;
+        batch.extend_from_slice(&c);
+        batch.extend_from_slice(&a[..5]);
+        append_message(&mut frame_buf, Bytes::from(batch));
+        got.extend(decode_all(&mut codec, &mut frame_buf));
+        append_message(&mut frame_buf, Bytes::copy_from_slice(&a[5..]));
+        got.extend(decode_all(&mut codec, &mut frame_buf));
+
+        assert_eq!(frame_buf.len(), 0);
+        assert_eq!(
+            got,
+            vec![
+                (1, b"first payload".to_vec()),
+                (3, b"second".to_vec()),
+                (5, b"third one".to_vec()),
+                (1, b"first payload".to_vec()),
+            ]
+        );
+    }
 }
