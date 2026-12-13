@@ -2327,13 +2327,13 @@ mod tests {
             .expect("reserve stream pair");
         let mut first = [0u8; 16];
         let peer_fut = async {
-            let _error_id = peer.recv_syn_stream().await;
+            let error_id = peer.recv_syn_stream().await;
             let data_id = peer.recv_syn_stream().await;
             let _ = peer.recv().await;
             peer.send_data(data_id, b"start", false);
-            data_id
+            (error_id, data_id)
         };
-        let (read, data_id) = tokio::join!(stream.read(&mut first), peer_fut);
+        let (read, (error_id, data_id)) = tokio::join!(stream.read(&mut first), peer_fut);
         assert_eq!(&first[..read.expect("first read")], b"start");
 
         // an oversized DATA frame whose payload hides a valid DATA frame
@@ -2349,6 +2349,8 @@ mod tests {
         peer.cmds
             .send(bad[26..].to_vec())
             .expect("peer task still running");
+        // an unsplit stream reads EOF once the error stream closes too
+        peer.send_data(error_id, b"", true);
         peer.send_data(data_id, b"good", true);
 
         let mut rest = Vec::new();
