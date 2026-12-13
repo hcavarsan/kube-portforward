@@ -103,6 +103,8 @@ pub(super) async fn run_reader<R: WsFrameReader>(parts: ReaderParts<R>, config: 
 
     let mut codec = SpdyCodec::with_max_frame_size(config.configured_max_frame_size);
     let mut frame_buf = BytesMut::with_capacity(16 * 1024);
+    // payload bytes of a rejected frame still to arrive from the transport
+    let mut skip_remaining = 0usize;
     let mut waiting_ping_ready = ping_ready;
 
     // session-level recv window tracking
@@ -150,7 +152,10 @@ pub(super) async fn run_reader<R: WsFrameReader>(parts: ReaderParts<R>, config: 
                             len = payload.len(),
                             "SPDY reader: received WS binary message"
                         );
-                        frame_buf.extend_from_slice(&payload);
+                        // drop the tail of a rejected oversized frame
+                        let skip = skip_remaining.min(payload.len());
+                        skip_remaining -= skip;
+                        frame_buf.extend_from_slice(&payload[skip..]);
 
                         let mut should_break = false;
                         while frame_buf.len() >= 8 {
@@ -191,6 +196,7 @@ pub(super) async fn run_reader<R: WsFrameReader>(parts: ReaderParts<R>, config: 
                                         if frame_buf.len() >= total {
                                             let _ = frame_buf.split_to(total);
                                         } else {
+                                            skip_remaining = total - frame_buf.len();
                                             frame_buf.clear();
                                             break;
                                         }

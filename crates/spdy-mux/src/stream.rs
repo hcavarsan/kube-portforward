@@ -1953,4 +1953,51 @@ mod tests {
         assert_eq!(rest.len(), expected.len(), "stream was truncated");
         assert_eq!(rest, expected);
     }
+
+    #[tokio::test]
+    async fn oversized_frame_split_across_reads_is_skipped_whole() {
+        let config = MuxConfig {
+            max_frame_size: 16,
+            ..test_config()
+        };
+        let (mux, mut peer) = spawn_test_peer(config).await;
+        let mut stream = mux
+            .open_stream_pair(vec![], vec![])
+            .expect("reserve stream pair");
+        let mut first = [0u8; 16];
+        let peer_fut = async {
+            let _error_id = peer.recv_syn_stream().await;
+            let data_id = peer.recv_syn_stream().await;
+            let _ = peer.recv().await;
+            peer.send_data(data_id, b"start", false);
+            data_id
+        };
+        let (read, data_id) = tokio::join!(stream.read(&mut first), peer_fut);
+        assert_eq!(&first[..read.expect("first read")], b"start");
+
+        // an oversized DATA frame whose payload hides a valid DATA frame
+        let codec = SpdyCodec::with_max_frame_size(TEST_MAX_FRAME);
+        let mut payload = vec![0u8; 18];
+        payload.extend_from_slice(&codec.encode_data(data_id, b"evil", false));
+        let bad = codec.encode_data(1001, &payload, false);
+        assert!(bad.len() > 26);
+        peer.cmds
+            .send(bad[..26].to_vec())
+            .expect("peer task still running");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        peer.cmds
+            .send(bad[26..].to_vec())
+            .expect("peer task still running");
+        peer.send_data(data_id, b"good", true);
+
+        let mut rest = Vec::new();
+        tokio::time::timeout(TEST_TIMEOUT, stream.read_to_end(&mut rest))
+            .await
+            .expect("read must finish")
+            .expect("read must end cleanly");
+        assert_eq!(
+            rest, b"good",
+            "payload bytes of a rejected frame were decoded as a frame"
+        );
+    }
 }
