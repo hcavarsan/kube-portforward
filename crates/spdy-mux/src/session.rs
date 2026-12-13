@@ -127,8 +127,10 @@ impl Session {
     ///
     /// Each `(writer, reader)` pair gets its own `MuxHandle` with independent
     /// reader/writer tasks. All handshakes and initial PING roundtrips
-    /// complete before this method returns. Streams are then distributed
-    /// round-robin across the pool.
+    /// complete before this method returns. Streams are then routed by
+    /// power-of-two-choices on inflight streams x RTT, with round-robin only
+    /// as the fallback when both picks are unavailable; see
+    /// [`Session::open_stream_pair`].
     ///
     /// # Graceful degradation
     ///
@@ -327,10 +329,14 @@ impl Session {
         self.capacity().saturating_sub(self.in_use())
     }
 
+    /// Whether no live member can open another stream pair, at either the
+    /// operating cap or the hard cap.
     pub fn is_full(&self) -> bool {
-        self.pool
-            .iter()
-            .all(|m| m.is_closed() || m.active_pairs() >= m.max_concurrent() as usize)
+        self.pool.iter().all(|m| {
+            m.is_closed()
+                || m.operating_capacity() == 0
+                || m.active_pairs() >= m.max_concurrent() as usize
+        })
     }
 
     /// Returns true when all underlying WebSockets have closed.

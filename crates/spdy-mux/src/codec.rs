@@ -24,7 +24,7 @@ const WINDOW_UPDATE_TYPE: u16 = 0x0009;
 
 const FLAG_FIN: u8 = 0x01;
 
-const SETTINGS_INITIAL_WINDOW_SIZE: u32 = 7;
+pub(crate) const SETTINGS_INITIAL_WINDOW_SIZE: u32 = 7;
 const SETTINGS_MAX_CONCURRENT_STREAMS: u32 = 4;
 
 /// Upper bound on a control-frame payload. Control frames are exempt from
@@ -101,11 +101,6 @@ impl SpdyCodec {
             dict_set_decompress: false,
             max_frame_size,
         }
-    }
-
-    /// Updates the max frame size (e.g. after getting peer SETTINGS).
-    pub(crate) const fn set_max_frame_size(&mut self, size: u32) {
-        self.max_frame_size = size;
     }
 
     /// Encodes a SYN_STREAM control frame.

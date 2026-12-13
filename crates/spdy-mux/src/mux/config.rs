@@ -1,11 +1,14 @@
 use std::time::Duration;
 
 /// Configurable limits for the SPDY multiplexer. Replaces all former
-/// hardcoded constants. Passed through `MuxHandle::spawn()` and
-/// `open_portforward_pair()`.
+/// hardcoded constants. Passed to [`Session::with_config`](crate::Session::with_config),
+/// which applies it to every connection of the pool.
 #[derive(Clone)]
 pub struct MuxConfig {
-    /// Number of parallel WebSocket connections per session
+    /// Not read by spdy-mux. The pool size of a session is the number of
+    /// transport pairs passed to
+    /// [`Session::with_config`](crate::Session::with_config), one connection
+    /// per pair.
     pub pool_size: usize,
     /// Initial per-stream send/recv window size (bytes).
     pub initial_window_size: u32,

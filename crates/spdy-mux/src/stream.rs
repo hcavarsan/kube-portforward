@@ -44,7 +44,9 @@ use crate::mux::{
 /// preserving the pre-opened spare-stream throughput optimization.
 ///
 /// Implements `AsyncRead + AsyncWrite` on the data half. The error half is
-/// available via `split()`.
+/// available via `split()`. Without a split, a read that reaches the data
+/// half's EOF waits for the error half to close and fails with the peer's
+/// error message when it sent one.
 pub struct Stream {
     state: StreamState,
 }
@@ -79,6 +81,9 @@ enum StreamState {
         max_frame_size: u32,
         read_buf: Option<Bytes>,
         read_eof: bool,
+        /// Bytes received on the error stream, reported once the data half
+        /// reaches EOF.
+        error_msg: Vec<u8>,
         graceful_shutdown: Arc<AtomicBool>,
         guard: StreamGuard,
     },
@@ -307,6 +312,7 @@ impl Stream {
                 max_frame_size,
                 read_buf,
                 read_eof,
+                error_msg,
                 graceful_shutdown,
                 guard,
             } => {
@@ -328,7 +334,7 @@ impl Stream {
                     },
                     ErrorStream {
                         error_rx,
-                        error_buf: None,
+                        error_buf: (!error_msg.is_empty()).then(|| Bytes::from(error_msg)),
                         error_eof: false,
                         shared,
                     },
@@ -385,6 +391,26 @@ fn poll_read_channel(
             Poll::Ready(Ok(()))
         }
         Poll::Pending => Poll::Pending,
+    }
+}
+
+/// Drain the error stream of an unsplit `Stream` once its data half hit
+/// EOF. Waits for the error stream to close, then returns the peer's error
+/// message (kubelet: "error forwarding port ...") if it sent one, so a failed
+/// forward is not read as an empty response.
+fn poll_error_after_eof(
+    error_rx: &mut mpsc::Receiver<Bytes>, error_msg: &mut Vec<u8>, cx: &mut Context<'_>,
+) -> Poll<io::Result<()>> {
+    loop {
+        match error_rx.poll_recv(cx) {
+            Poll::Ready(Some(b)) => error_msg.extend_from_slice(&b),
+            Poll::Ready(None) if error_msg.is_empty() => return Poll::Ready(Ok(())),
+            Poll::Ready(None) => {
+                let msg = String::from_utf8_lossy(&std::mem::take(error_msg)).into_owned();
+                return Poll::Ready(Err(io::Error::other(msg)));
+            }
+            Poll::Pending => return Poll::Pending,
+        }
     }
 }
 
@@ -622,6 +648,7 @@ fn finish_unopened_stream(this: &mut Stream, parts: OpenedStreamParts) {
         max_frame_size,
         read_buf,
         read_eof,
+        error_msg: Vec::new(),
         graceful_shutdown,
         guard,
     };
@@ -664,18 +691,27 @@ impl AsyncRead for Stream {
         match &mut this.state {
             StreamState::Opened {
                 data_rx,
+                error_rx,
                 read_buf,
                 read_eof,
+                error_msg,
                 send_window,
                 ..
-            } => poll_read_channel(
-                data_rx,
-                read_buf,
-                read_eof,
-                || send_window.read_fin(),
-                cx,
-                buf,
-            ),
+            } => {
+                let filled = buf.filled().len();
+                let res = poll_read_channel(
+                    data_rx,
+                    read_buf,
+                    read_eof,
+                    || send_window.read_fin(),
+                    cx,
+                    buf,
+                );
+                if matches!(res, Poll::Ready(Ok(()))) && *read_eof && buf.filled().len() == filled {
+                    return poll_error_after_eof(error_rx, error_msg, cx);
+                }
+                res
+            }
             StreamState::Unopened { .. } | StreamState::Transitioning => unreachable!(),
         }
     }
@@ -690,11 +726,25 @@ impl AsyncBufRead for Stream {
         match &mut this.state {
             StreamState::Opened {
                 data_rx,
+                error_rx,
                 read_buf,
                 read_eof,
+                error_msg,
                 send_window,
                 ..
-            } => poll_fill_buf_channel(data_rx, read_buf, read_eof, || send_window.read_fin(), cx),
+            } => {
+                match poll_fill_buf_channel(
+                    data_rx,
+                    read_buf,
+                    read_eof,
+                    || send_window.read_fin(),
+                    cx,
+                ) {
+                    Poll::Ready(Ok([])) => {}
+                    other => return other,
+                }
+                poll_error_after_eof(error_rx, error_msg, cx).map_ok(|()| &[][..])
+            }
             StreamState::Unopened { .. } | StreamState::Transitioning => unreachable!(),
         }
     }
@@ -1043,6 +1093,83 @@ mod tests {
             let frame = codec.encode_data(stream_id, payload, fin);
             self.cmds.send(frame).expect("peer task still running");
         }
+
+        fn send_control(&self, frame: Vec<u8>) {
+            self.cmds.send(frame).expect("peer task still running");
+        }
+    }
+
+    /// Opens a stream with an 8-byte send window, fills it, and returns the
+    /// stream with the data stream id once the peer has seen the bytes.
+    async fn stream_with_exhausted_window() -> (MuxHandle, TestPeer, Stream, u32) {
+        let config = MuxConfig {
+            initial_window_size: 8,
+            ..test_config()
+        };
+        let (mux, mut peer) = spawn_test_peer(config).await;
+        let mut stream = mux
+            .open_stream_pair(vec![], vec![])
+            .expect("reserve stream pair");
+        let peer_fut = async {
+            peer.recv_syn_stream().await;
+            let data_id = peer.recv_syn_stream().await;
+            peer.recv().await; // error stream half-close
+            match peer.recv().await {
+                Frame::Data {
+                    stream_id, payload, ..
+                } => {
+                    assert_eq!(stream_id, data_id);
+                    assert_eq!(&payload[..], b"01234567");
+                }
+                other => panic!("expected DATA, got {other:?}"),
+            }
+            data_id
+        };
+        let (write_result, data_id) = tokio::time::timeout(TEST_TIMEOUT, async {
+            tokio::join!(stream.write_all(b"01234567"), peer_fut)
+        })
+        .await
+        .expect("filling the send window did not complete");
+        write_result.expect("write failed");
+        (mux, peer, stream, data_id)
+    }
+
+    async fn assert_blocked_write_resumes_after(
+        peer: &mut TestPeer, stream: &mut Stream, unblock: Vec<u8>,
+    ) {
+        let mut write = std::pin::pin!(stream.write(b"tail"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut write)
+                .await
+                .is_err(),
+            "write must wait while the send window is empty"
+        );
+        peer.send_control(unblock);
+        let n = tokio::time::timeout(TEST_TIMEOUT, write)
+            .await
+            .expect("blocked write never resumed after the peer opened the window")
+            .expect("write failed");
+        assert_eq!(n, 4);
+        match peer.recv().await {
+            Frame::Data { payload, .. } => assert_eq!(&payload[..], b"tail"),
+            other => panic!("expected DATA, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn window_update_resumes_a_write_blocked_on_the_send_window() {
+        let (_mux, mut peer, mut stream, data_id) = stream_with_exhausted_window().await;
+        let codec = SpdyCodec::with_max_frame_size(TEST_MAX_FRAME);
+        let update = codec.encode_window_update(data_id, 8);
+        assert_blocked_write_resumes_after(&mut peer, &mut stream, update).await;
+    }
+
+    #[tokio::test]
+    async fn settings_initial_window_raise_resumes_a_blocked_write() {
+        let (_mux, mut peer, mut stream, _) = stream_with_exhausted_window().await;
+        let codec = SpdyCodec::with_max_frame_size(TEST_MAX_FRAME);
+        let settings = codec.encode_settings(&[(crate::codec::SETTINGS_INITIAL_WINDOW_SIZE, 16)]);
+        assert_blocked_write_resumes_after(&mut peer, &mut stream, settings).await;
     }
 
     async fn run_test_peer(
@@ -1082,7 +1209,7 @@ mod tests {
                                     }
                                     continue;
                                 }
-                                if matches!(frame, Frame::Settings { .. } | Frame::WindowUpdate { stream_id: 0, .. }) {
+                                if matches!(frame, Frame::Settings { .. }) {
                                     continue;
                                 }
                                 if event_tx.send(frame).is_err() {
@@ -1232,6 +1359,91 @@ mod tests {
         .expect("fill_buf did not complete: server-first fill_buf still blocks forever");
 
         assert_eq!(data, b"greeting");
+    }
+
+    /// Kubelet failure path: error message + FIN on the error stream, then an
+    /// empty DATA+FIN on the data stream.
+    async fn open_and_fail_forward(
+        peer: &mut TestPeer, stream: &mut Stream, error_payload: &'static [u8],
+    ) {
+        let peer_fut = async {
+            let error_id = peer.recv_syn_stream().await;
+            let data_id = peer.recv_syn_stream().await;
+            peer.send_data(error_id, error_payload, true);
+            peer.send_data(data_id, b"", true);
+        };
+        let (write, ()) = tokio::time::timeout(TEST_TIMEOUT, async {
+            tokio::join!(stream.write_all(b"GET / HTTP/1.1\r\n\r\n"), peer_fut)
+        })
+        .await
+        .expect("open timed out");
+        write.expect("write failed");
+    }
+
+    const FORWARD_ERR: &[u8] = b"error forwarding port 8080: connection refused";
+
+    #[tokio::test]
+    async fn unsplit_read_reports_error_stream_message() {
+        let (mux, mut peer) = spawn_test_peer(test_config()).await;
+        let mut stream = mux.open_stream_pair(vec![], vec![]).expect("reserve");
+        open_and_fail_forward(&mut peer, &mut stream, FORWARD_ERR).await;
+
+        let mut out = Vec::new();
+        let err = tokio::time::timeout(TEST_TIMEOUT, stream.read_to_end(&mut out))
+            .await
+            .expect("read timed out")
+            .expect_err("failed forward read as clean eof");
+        assert_eq!(out, b"");
+        assert!(err.to_string().contains("connection refused"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn unsplit_fill_buf_reports_error_stream_message() {
+        let (mux, mut peer) = spawn_test_peer(test_config()).await;
+        let mut stream = mux.open_stream_pair(vec![], vec![]).expect("reserve");
+        open_and_fail_forward(&mut peer, &mut stream, FORWARD_ERR).await;
+
+        let err = tokio::time::timeout(TEST_TIMEOUT, stream.fill_buf())
+            .await
+            .expect("fill_buf timed out")
+            .expect_err("failed forward read as clean eof");
+        assert!(
+            err.to_string().contains("error forwarding port 8080"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unsplit_read_is_clean_eof_when_error_stream_empty() {
+        let (mux, mut peer) = spawn_test_peer(test_config()).await;
+        let mut stream = mux.open_stream_pair(vec![], vec![]).expect("reserve");
+        open_and_fail_forward(&mut peer, &mut stream, b"").await;
+
+        let mut out = Vec::new();
+        let n = tokio::time::timeout(TEST_TIMEOUT, stream.read_to_end(&mut out))
+            .await
+            .expect("read timed out")
+            .expect("empty error stream must read as clean eof");
+        assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn split_data_stream_still_reads_clean_eof_with_error_message() {
+        let (mux, mut peer) = spawn_test_peer(test_config()).await;
+        let mut stream = mux.open_stream_pair(vec![], vec![]).expect("reserve");
+        open_and_fail_forward(&mut peer, &mut stream, FORWARD_ERR).await;
+        let (mut data, mut error) = stream.split();
+
+        let mut out = Vec::new();
+        let mut msg = Vec::new();
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            data.read_to_end(&mut out).await.expect("split data read");
+            error.read_to_end(&mut msg).await.expect("split error read");
+        })
+        .await
+        .expect("split reads timed out");
+        assert_eq!(out, b"");
+        assert_eq!(msg, FORWARD_ERR);
     }
 
     #[tokio::test]
@@ -1723,6 +1935,7 @@ mod tests {
                 }
             }
             assert_eq!(received, request);
+            peer.send_data(error_id, b"", true);
             peer.send_data(data_id, &reply, true);
         };
         tokio::time::timeout(TEST_TIMEOUT, async {
@@ -1778,6 +1991,7 @@ mod tests {
                 }
                 frame => panic!("expected empty DATA+FIN for data_id, got {frame:?}"),
             }
+            peer.send_data(error_id, b"", true);
             peer.send_data(data_id, &reply, true);
         };
         tokio::time::timeout(TEST_TIMEOUT, async {
@@ -1832,6 +2046,40 @@ mod tests {
             .expect("shutdown on a dead mux must not hang")
             .expect_err("shutdown on an already-closed mux must not silently succeed");
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
+    async fn peer_settings_cannot_raise_the_incoming_frame_limit() {
+        let config = MuxConfig {
+            max_frame_size: 64,
+            ..test_config()
+        };
+        let (mux, mut peer) = spawn_test_peer(config).await;
+        let (mut data, _errors) = mux.open_stream_pair(vec![], vec![]).unwrap().split();
+
+        let peer_fut = async {
+            let _error_id = peer.recv_syn_stream().await;
+            let data_id = peer.recv_syn_stream().await;
+            let _ = peer.recv().await;
+            let codec = SpdyCodec::with_max_frame_size(TEST_MAX_FRAME);
+            peer.cmds
+                .send(codec.encode_settings(&[(5, 1024 * 1024)]))
+                .unwrap();
+            peer.send_data(data_id, &[7u8; 4096], false);
+            match peer.recv().await {
+                Frame::RstStream { stream_id, .. } => assert_eq!(stream_id, data_id),
+                other => panic!("expected RST_STREAM for the oversized DATA, got {other:?}"),
+            }
+        };
+        let mut buf = [0u8; 8192];
+        let (read, ()) = tokio::time::timeout(TEST_TIMEOUT, async {
+            tokio::join!(data.read(&mut buf), peer_fut)
+        })
+        .await
+        .expect("no RST_STREAM for the oversized DATA frame");
+        if let Ok(n) = read {
+            panic!("accepted a {n}-byte DATA payload past the configured 64-byte max_frame_size");
+        }
     }
 
     #[tokio::test]
@@ -1923,9 +2171,10 @@ mod tests {
             .expect("reserve stream pair");
         let mut first = [0u8; 16];
         let peer_fut = async {
-            let _error_id = peer.recv_syn_stream().await;
+            let error_id = peer.recv_syn_stream().await;
             let data_id = peer.recv_syn_stream().await;
             let _ = peer.recv().await;
+            peer.send_data(error_id, b"", true);
             peer.send_data(data_id, b"start", false);
             data_id
         };
@@ -1952,5 +2201,164 @@ mod tests {
             .expect("read must end cleanly");
         assert_eq!(rest.len(), expected.len(), "stream was truncated");
         assert_eq!(rest, expected);
+    }
+
+    /// Opens a stream pair with a small receive window and has the peer send
+    /// one DATA frame larger than half of it on the data stream. Returns the
+    /// peer, the data stream id and the payload size.
+    async fn peer_sends_past_half_window() -> (MuxHandle, Stream, TestPeer, u32, u32) {
+        const WINDOW: u32 = 4096;
+        let config = MuxConfig {
+            initial_window_size: WINDOW,
+            ..test_config()
+        };
+        let (mux, mut peer) = spawn_test_peer(config).await;
+        let mut stream = mux
+            .open_stream_pair(vec![], vec![])
+            .expect("reserve stream pair");
+        let payload = vec![7u8; (WINDOW / 2 + 1000) as usize];
+        let peer_fut = async {
+            let _error_id = peer.recv_syn_stream().await;
+            let data_id = peer.recv_syn_stream().await;
+            let _ = peer.recv().await;
+            peer.send_data(data_id, &payload, false);
+            data_id
+        };
+        let mut buf = vec![0u8; payload.len()];
+        let (read, data_id) = tokio::join!(stream.read_exact(&mut buf), peer_fut);
+        read.expect("read the payload");
+        (mux, stream, peer, data_id, payload.len() as u32)
+    }
+
+    async fn recv_window_update(peer: &mut TestPeer, want_id: u32) -> u32 {
+        loop {
+            if let Frame::WindowUpdate {
+                stream_id,
+                delta_window_size,
+            } = peer.recv().await
+                && stream_id == want_id
+            {
+                return delta_window_size;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_window_update_follows_consumed_data() {
+        let (_mux, _stream, mut peer, data_id, sent) = peer_sends_past_half_window().await;
+        assert_eq!(recv_window_update(&mut peer, data_id).await, sent);
+    }
+
+    #[tokio::test]
+    async fn session_window_update_follows_consumed_data() {
+        let (_mux, _stream, mut peer, _data_id, sent) = peer_sends_past_half_window().await;
+        assert_eq!(recv_window_update(&mut peer, 0).await, sent);
+    }
+
+    /// Opens a stream pair, lets the peer answer, then has the peer send
+    /// `frames` DATA frames of `chunk_len` bytes and a FIN while nobody reads.
+    /// Returns the stream and the bytes sent.
+    async fn send_unread_frames(
+        config: MuxConfig, frames: usize, chunk_len: usize,
+    ) -> (Stream, Vec<u8>, MuxHandle, TestPeer) {
+        let (mux, mut peer) = spawn_test_peer(config).await;
+        let mut stream = mux
+            .open_stream_pair(vec![], vec![])
+            .expect("reserve stream pair");
+        stream.write_all(b"x").await.expect("open stream");
+        let error_id = peer.recv_syn_stream().await;
+        let data_id = peer.recv_syn_stream().await;
+        let codec = SpdyCodec::with_max_frame_size(TEST_MAX_FRAME);
+        let mut wire = codec.encode_data(error_id, b"", true);
+        let mut expected = Vec::new();
+        for i in 0..frames {
+            let chunk = vec![(i % 251) as u8; chunk_len];
+            wire.extend_from_slice(&codec.encode_data(data_id, &chunk, i == frames - 1));
+            expected.extend_from_slice(&chunk);
+        }
+        peer.cmds.send(wire).expect("peer task still running");
+        // let the worker route every frame before the first read.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        (stream, expected, mux, peer)
+    }
+
+    #[tokio::test]
+    async fn frames_past_the_stream_buffer_are_kept_until_read() {
+        let config = MuxConfig {
+            stream_data_buffer: 4,
+            ..test_config()
+        };
+        let (mut stream, expected, _mux, _peer) = send_unread_frames(config, 100, 1).await;
+        let mut rest = Vec::new();
+        tokio::time::timeout(TEST_TIMEOUT, stream.read_to_end(&mut rest))
+            .await
+            .expect("read must finish")
+            .expect("read must end cleanly");
+        assert_eq!(rest, expected, "stream was truncated or reordered");
+    }
+
+    #[tokio::test]
+    async fn peer_past_the_recv_window_reads_an_error_not_eof() {
+        let config = MuxConfig {
+            stream_data_buffer: 1,
+            initial_window_size: 16,
+            ..test_config()
+        };
+        let (mut stream, _expected, _mux, _peer) = send_unread_frames(config, 10, 4).await;
+        let mut rest = Vec::new();
+        let result = tokio::time::timeout(TEST_TIMEOUT, stream.read_to_end(&mut rest))
+            .await
+            .expect("read must finish");
+        assert!(
+            result.is_err(),
+            "undeliverable data must not read as a clean EOF"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_frame_split_across_reads_is_skipped_whole() {
+        let config = MuxConfig {
+            max_frame_size: 16,
+            ..test_config()
+        };
+        let (mux, mut peer) = spawn_test_peer(config).await;
+        let mut stream = mux
+            .open_stream_pair(vec![], vec![])
+            .expect("reserve stream pair");
+        let mut first = [0u8; 16];
+        let peer_fut = async {
+            let _error_id = peer.recv_syn_stream().await;
+            let data_id = peer.recv_syn_stream().await;
+            let _ = peer.recv().await;
+            peer.send_data(data_id, b"start", false);
+            data_id
+        };
+        let (read, data_id) = tokio::join!(stream.read(&mut first), peer_fut);
+        assert_eq!(&first[..read.expect("first read")], b"start");
+
+        // an oversized DATA frame whose payload hides a valid DATA frame
+        let codec = SpdyCodec::with_max_frame_size(TEST_MAX_FRAME);
+        let mut payload = vec![0u8; 18];
+        payload.extend_from_slice(&codec.encode_data(data_id, b"evil", false));
+        let bad = codec.encode_data(1001, &payload, false);
+        assert!(bad.len() > 26);
+        peer.cmds
+            .send(bad[..26].to_vec())
+            .expect("peer task still running");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        peer.cmds
+            .send(bad[26..].to_vec())
+            .expect("peer task still running");
+        peer.send_data(data_id, b"good", true);
+
+        let mut rest = Vec::new();
+        tokio::time::timeout(TEST_TIMEOUT, stream.read_to_end(&mut rest))
+            .await
+            .expect("read must finish")
+            .expect("read must end cleanly");
+        assert_eq!(
+            rest, b"good",
+            "payload bytes of a rejected frame were decoded as a frame"
+        );
     }
 }
