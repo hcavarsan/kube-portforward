@@ -103,11 +103,6 @@ impl SpdyCodec {
         }
     }
 
-    /// Updates the max frame size (e.g. after getting peer SETTINGS).
-    pub(crate) const fn set_max_frame_size(&mut self, size: u32) {
-        self.max_frame_size = size;
-    }
-
     /// Encodes a SYN_STREAM control frame.
     ///
     /// Priority is set to 0 for all port-forward streams.

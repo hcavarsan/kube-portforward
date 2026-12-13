@@ -1972,6 +1972,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn peer_settings_cannot_raise_the_incoming_frame_limit() {
+        let config = MuxConfig {
+            max_frame_size: 64,
+            ..test_config()
+        };
+        let (mux, mut peer) = spawn_test_peer(config).await;
+        let (mut data, _errors) = mux.open_stream_pair(vec![], vec![]).unwrap().split();
+
+        let peer_fut = async {
+            let _error_id = peer.recv_syn_stream().await;
+            let data_id = peer.recv_syn_stream().await;
+            let _ = peer.recv().await;
+            let codec = SpdyCodec::with_max_frame_size(TEST_MAX_FRAME);
+            peer.cmds
+                .send(codec.encode_settings(&[(5, 1024 * 1024)]))
+                .unwrap();
+            peer.send_data(data_id, &[7u8; 4096], false);
+            match peer.recv().await {
+                Frame::RstStream { stream_id, .. } => assert_eq!(stream_id, data_id),
+                other => panic!("expected RST_STREAM for the oversized DATA, got {other:?}"),
+            }
+        };
+        let mut buf = [0u8; 8192];
+        let (read, ()) = tokio::time::timeout(TEST_TIMEOUT, async {
+            tokio::join!(data.read(&mut buf), peer_fut)
+        })
+        .await
+        .expect("no RST_STREAM for the oversized DATA frame");
+        if let Ok(n) = read {
+            panic!("accepted a {n}-byte DATA payload past the configured 64-byte max_frame_size");
+        }
+    }
+
+    #[tokio::test]
     async fn transport_break_mid_response_reads_broken_pipe() {
         let (mux, mut peer) = spawn_test_peer(test_config()).await;
         let mut stream = mux

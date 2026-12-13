@@ -33,6 +33,18 @@ use crate::transport::{
     WsMessage,
 };
 
+/// Outgoing frame size after a peer advertises `peer` through SETTINGS id 5.
+///
+/// The peer can only lower it below `configured`. Values that leave no room
+/// for a DATA payload past the 8-byte header are ignored so writes never stall.
+const fn outgoing_max_frame_size(configured: u32, peer: u32) -> u32 {
+    if peer <= 8 || peer > configured {
+        configured
+    } else {
+        peer
+    }
+}
+
 /// Value-only configuration for the reader task.
 #[derive(Clone, Copy)]
 pub(super) struct ReaderConfig {
@@ -80,7 +92,6 @@ pub(super) struct ReaderContext<'a> {
     pub shared: &'a ReaderSharedState,
     pub waiting_ping_ready: &'a mut Option<oneshot::Sender<Result<(), Error>>>,
     pub session_recv_consumed: &'a mut u64,
-    pub codec: &'a mut SpdyCodec,
 }
 
 /// Reads WebSocket frames, decodes them through the SPDY codec (decompressor
@@ -162,7 +173,6 @@ pub(super) async fn run_reader<R: WsFrameReader>(parts: ReaderParts<R>, config: 
                                         shared: &shared,
                                         waiting_ping_ready: &mut waiting_ping_ready,
                                         session_recv_consumed: &mut session_recv_consumed,
-                                        codec: &mut codec,
                                     };
                                     if route_frame(frame, &mut ctx).await.is_err() {
                                         should_break = true;
@@ -404,17 +414,37 @@ pub(super) async fn route_frame(frame: Frame, ctx: &mut ReaderContext<'_>) -> Re
                 ctx.shared.peer_max_concurrent.store(max, Ordering::Release);
             }
 
-            // honor MAX_FRAME_SIZE
+            // a peer MAX_FRAME_SIZE may only lower the outgoing frame size; the
+            // incoming limit always stays at the configured value
             if let Some(mfs) = max_frame_size {
+                let outgoing = outgoing_max_frame_size(ctx.config.configured_max_frame_size, mfs);
                 tracing::debug!(
-                    max_frame_size = mfs,
+                    peer_max_frame_size = mfs,
+                    max_frame_size = outgoing,
                     "SPDY SETTINGS: peer updated MAX_FRAME_SIZE"
                 );
-                ctx.shared.max_frame_size.store(mfs, Ordering::Release);
-                ctx.codec.set_max_frame_size(mfs);
+                ctx.shared.max_frame_size.store(outgoing, Ordering::Release);
             }
         }
         Frame::Unknown => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::outgoing_max_frame_size;
+
+    #[test]
+    fn peer_max_frame_size_only_lowers_the_outgoing_limit() {
+        assert_eq!(outgoing_max_frame_size(64, 1024 * 1024), 64);
+        assert_eq!(outgoing_max_frame_size(64, 32), 32);
+        assert_eq!(
+            outgoing_max_frame_size(64, 0),
+            64,
+            "0 must not stall writes"
+        );
+        assert_eq!(outgoing_max_frame_size(64, 8), 64, "no room for a payload");
+        assert_eq!(outgoing_max_frame_size(64, 9), 9);
+    }
 }
