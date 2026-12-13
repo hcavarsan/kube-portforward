@@ -101,7 +101,13 @@ impl Session {
             .open_stream_pair(error_headers, data_headers)
             .await
             .map(Stream::from_spdy)
-            .map_err(Error::from)
+            .map_err(|err| match err {
+                spdy_mux::Error::CapacityExhausted { in_use, limit } => Error::CapacityExhausted {
+                    in_use,
+                    capacity: limit as usize,
+                },
+                err => Error::from(err),
+            })
     }
 
     /// Pre open spare streams up to `SPARE_STREAM_CAP`.
@@ -281,5 +287,32 @@ mod tests {
             .unwrap();
             assert_eq!(received, payload);
         }
+    }
+
+    #[tokio::test]
+    async fn connect_at_the_operating_cap_reports_capacity_exhausted() {
+        let mux = spdy_mux::Session::with_config(
+            vec![loopback_conn(None)],
+            CancellationToken::new(),
+            spdy_mux::MuxConfig {
+                operating_max_streams: 2,
+                max_concurrent_streams: 4,
+                ..spdy_mux::MuxConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let session = Session::from_spdy(mux, Subprotocol::LegacySpdy, 8080);
+        let _first = session.connect().await.unwrap();
+        assert!(!session.is_full());
+        let _second = session.connect().await.unwrap();
+        assert!(session.is_full());
+        let Err(err) = session.connect().await else {
+            panic!("connect past the operating cap succeeded");
+        };
+        assert!(
+            matches!(err, Error::CapacityExhausted { in_use: 2, .. }),
+            "{err:?}"
+        );
     }
 }
