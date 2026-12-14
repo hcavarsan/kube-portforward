@@ -664,4 +664,26 @@ mod tests {
             "the rejected connection must not be reused for the legacy fallback"
         );
     }
+
+    #[test]
+    fn portforward_uri_rejects_names_that_change_the_path() {
+        let cluster_url: Uri = "https://cluster.example:6443".parse().unwrap();
+        let uri = portforward_uri(&cluster_url, "default", "web-0").unwrap();
+        assert_eq!(
+            uri.to_string(),
+            "https://cluster.example:6443/api/v1/namespaces/default/pods/web-0/portforward"
+        );
+
+        for bad in ["a/b", "x?y", "x#y", "a\nb", "a\u{7f}b", "p\u{e9}d", ""] {
+            for (namespace, pod) in [(bad, "web-0"), ("default", bad)] {
+                match portforward_uri(&cluster_url, namespace, pod) {
+                    Err(Error::Configuration(msg)) => assert!(
+                        msg.starts_with("invalid namespace or pod name"),
+                        "{namespace:?}/{pod:?}: {msg}"
+                    ),
+                    other => panic!("{namespace:?}/{pod:?} accepted: {other:?}"),
+                }
+            }
+        }
+    }
 }
