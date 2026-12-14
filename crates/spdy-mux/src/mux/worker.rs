@@ -251,7 +251,11 @@ pub(super) fn dispatch_frame_in_worker(
                 }
 
                 if remove {
-                    streams.remove(&stream_id);
+                    // poison the send window so a pending or later write on
+                    // the reset stream returns BrokenPipe.
+                    if let Some(state) = streams.remove(&stream_id) {
+                        state.send_window.close();
+                    }
                     let _ = cmd_tx.try_send(MuxCommand::CloseStream {
                         stream_id,
                         status: RST_STATUS_FLOW_CONTROL,
@@ -393,5 +397,56 @@ pub(super) fn apply_registration(
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn flow_control_reset_closes_send_window() {
+        let (data_tx, _data_rx) = mpsc::channel::<Bytes>(1);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<MuxCommand>(8);
+        let (window_tx, _window_rx) = mpsc::channel::<MuxCommand>(8);
+        let send_window = Arc::new(SendWindow::new(16));
+        let mut streams = HashMap::new();
+        streams.insert(
+            1,
+            StreamState {
+                data_tx: Some(data_tx),
+                send_window: Arc::clone(&send_window),
+                consumed_since_update: 0,
+                overflow: None,
+            },
+        );
+        let mut pending_replies = HashMap::new();
+        for len in [4, 64] {
+            dispatch_frame_in_worker(
+                Frame::Data {
+                    stream_id: 1,
+                    payload: Bytes::from(vec![0u8; len]),
+                    fin: false,
+                },
+                &mut streams,
+                &mut pending_replies,
+                &cmd_tx,
+                &window_tx,
+                16,
+            );
+        }
+
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(MuxCommand::CloseStream {
+                stream_id: 1,
+                status: RST_STATUS_FLOW_CONTROL
+            })
+        ));
+        assert!(!streams.contains_key(&1));
+        assert!(
+            send_window.is_closed(),
+            "stream reset for flow control, send window still open"
+        );
     }
 }
