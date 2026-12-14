@@ -388,11 +388,10 @@ impl<R: AsyncRead + Unpin + Send> RawSpdyReader<R> {
 
 impl<R: AsyncRead + Unpin + Send> WsFrameReader for RawSpdyReader<R> {
     async fn read_message(&mut self) -> Option<Result<WsMessage, TransportError>> {
-        // ensure the buffer has spare capacity. read_buf appends in-place
-        // and grows the buffer if needed.
-        if self.buf.capacity() == self.buf.len() {
-            self.buf.reserve(RAW_READ_BUF_SIZE);
-        }
+        // offer a full read buffer every time: after `split` the spare capacity
+        // left over is often only a few bytes, which would cap the next read.
+        // `reserve` is a no-op when the spare capacity is already enough.
+        self.buf.reserve(RAW_READ_BUF_SIZE);
         match self.inner.read_buf(&mut self.buf).await {
             Ok(0) => None,
             Ok(_) => {
@@ -427,6 +426,8 @@ where
 mod tests {
     use std::time::Duration;
 
+    use tokio::io::AsyncWriteExt;
+
     use super::*;
 
     #[tokio::test]
@@ -449,6 +450,44 @@ mod tests {
             .unwrap();
         assert_eq!(frame.opcode, fastwebsockets::OpCode::Binary);
         assert_eq!(&*frame.payload, b"buffered frame");
+    }
+
+    #[tokio::test]
+    async fn raw_reader_does_not_shrink_reads_after_a_large_read() {
+        const BLOCK: usize = 12_000;
+        const TOTAL: usize = 1024 * 1024;
+        let (client, server) = tokio::io::duplex(BLOCK);
+        let (_writer, mut reader) = split_raw_spdy(client);
+        let peer = tokio::spawn(async move {
+            let mut server = server;
+            let block = vec![0xAB; BLOCK];
+            let mut sent = 0;
+            while sent < TOTAL {
+                let n = BLOCK.min(TOTAL - sent);
+                server.write_all(&block[..n]).await.unwrap();
+                sent += n;
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let mut lens = Vec::new();
+        let mut received = 0;
+        while received < TOTAL {
+            let Some(Ok(WsMessage::Binary(chunk))) = reader.read_message().await else {
+                panic!("reader ended before all data arrived");
+            };
+            received += chunk.len();
+            lens.push(chunk.len());
+        }
+        peer.await.unwrap();
+
+        assert_eq!(received, TOTAL);
+        let (_last, rest) = lens.split_last().unwrap();
+        assert!(
+            rest.iter().all(|&len| len >= BLOCK),
+            "short chunks: {:?}",
+            rest.iter().filter(|&&len| len < BLOCK).collect::<Vec<_>>()
+        );
     }
 
     #[tokio::test]
