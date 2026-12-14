@@ -78,6 +78,7 @@ enum StreamState {
         error_rx: mpsc::Receiver<Bytes>,
         write_tx: PollSender<MuxCommand>,
         send_window: Arc<SendWindow>,
+        error_send_window: Arc<SendWindow>,
         max_frame_size: u32,
         read_buf: Option<Bytes>,
         read_eof: bool,
@@ -202,6 +203,9 @@ pub(crate) struct OpenedStreamParts {
     pub data_id: u32,
     pub error_id: u32,
     pub send_window: Arc<SendWindow>,
+    /// Error stream's window; only its `read_fin` flag is read, to tell a
+    /// FIN on the error stream from a reset or a dead transport.
+    pub error_send_window: Arc<SendWindow>,
     pub ctrl_permit_error: mpsc::OwnedPermit<MuxCommand>,
     pub ctrl_permit_data: mpsc::OwnedPermit<MuxCommand>,
     pub close_reg_permit_error: mpsc::OwnedPermit<StreamRegistration>,
@@ -309,6 +313,7 @@ impl Stream {
                 error_rx,
                 write_tx,
                 send_window,
+                error_send_window,
                 max_frame_size,
                 read_buf,
                 read_eof,
@@ -320,6 +325,7 @@ impl Stream {
                     data_id,
                     write_tx,
                     send_window,
+                    error_send_window,
                     graceful_shutdown,
                     guard,
                 };
@@ -645,6 +651,7 @@ fn finish_unopened_stream(this: &mut Stream, parts: OpenedStreamParts) {
         error_rx,
         write_tx,
         send_window: parts.send_window,
+        error_send_window: parts.error_send_window,
         max_frame_size,
         read_buf,
         read_eof,
@@ -840,6 +847,7 @@ struct OpenedShared {
     data_id: u32,
     write_tx: PollSender<MuxCommand>,
     send_window: Arc<SendWindow>,
+    error_send_window: Arc<SendWindow>,
     graceful_shutdown: Arc<AtomicBool>,
     /// Kept alive for its `Drop` impl, which sends RST_STREAM (or skips on
     /// graceful shutdown) and notifies the workers. Never read directly.
@@ -871,6 +879,7 @@ fn finish_shared_open(guard: &mut SharedSplitState, parts: OpenedStreamParts) {
         data_id: parts.data_id,
         write_tx,
         send_window: parts.send_window,
+        error_send_window: parts.error_send_window,
         graceful_shutdown,
         guard: stream_guard,
     });
@@ -898,6 +907,14 @@ fn ensure_shared_open(shared: &parking_lot::Mutex<SharedSplitState>) -> io::Resu
 fn shared_peer_fin(shared: &parking_lot::Mutex<SharedSplitState>) -> bool {
     match &*shared.lock() {
         SharedSplitState::Opened(o) => o.send_window.read_fin(),
+        SharedSplitState::Unopened(_) | SharedSplitState::Transitioning => unreachable!(),
+    }
+}
+
+/// Whether the peer half-closed the error stream with FIN.
+fn shared_error_fin(shared: &parking_lot::Mutex<SharedSplitState>) -> bool {
+    match &*shared.lock() {
+        SharedSplitState::Opened(o) => o.error_send_window.read_fin(),
         SharedSplitState::Unopened(_) | SharedSplitState::Transitioning => unreachable!(),
     }
 }
@@ -1034,7 +1051,7 @@ impl AsyncRead for ErrorStream {
             &mut this.error_rx,
             &mut this.error_buf,
             &mut this.error_eof,
-            || true,
+            || shared_error_fin(&this.shared),
             cx,
             buf,
         )
@@ -2128,6 +2145,45 @@ mod tests {
             .await
             .expect("fill_buf timed out");
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
+    async fn transport_break_reads_broken_pipe_on_split_error_stream() {
+        let (mux, mut peer) = spawn_test_peer(test_config()).await;
+        let (_data, mut errors) = mux.open_stream_pair(vec![], vec![]).unwrap().split();
+        let peer_fut = async {
+            let _error_id = peer.recv_syn_stream().await;
+            let _data_id = peer.recv_syn_stream().await;
+            drop(peer);
+        };
+        let mut out = Vec::new();
+        let (result, ()) = tokio::join!(
+            tokio::time::timeout(TEST_TIMEOUT, errors.read_to_end(&mut out)),
+            peer_fut
+        );
+        let result = result.expect("read_to_end timed out");
+        assert!(mux.is_closed());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
+    async fn fin_on_split_error_stream_reads_message_then_clean_eof() {
+        let (mux, mut peer) = spawn_test_peer(test_config()).await;
+        let (_data, mut errors) = mux.open_stream_pair(vec![], vec![]).unwrap().split();
+        let peer_fut = async {
+            let error_id = peer.recv_syn_stream().await;
+            let _data_id = peer.recv_syn_stream().await;
+            peer.send_data(error_id, b"error forwarding port", true);
+            peer
+        };
+        let mut out = Vec::new();
+        let (result, peer) = tokio::join!(
+            tokio::time::timeout(TEST_TIMEOUT, errors.read_to_end(&mut out)),
+            peer_fut
+        );
+        drop(peer);
+        assert_eq!(result.expect("read_to_end timed out").unwrap(), 21);
+        assert_eq!(out, b"error forwarding port");
     }
 
     #[tokio::test]
