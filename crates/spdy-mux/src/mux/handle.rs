@@ -582,6 +582,7 @@ impl MuxHandle {
             data_id,
             error_id,
             send_window: data_send_window,
+            error_send_window,
             ctrl_permit_error,
             ctrl_permit_data,
             close_reg_permit_error,
