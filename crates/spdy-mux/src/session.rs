@@ -104,10 +104,11 @@ impl RttSample<'_> {
 /// SPDY/3.1 session: one or more transport connections carrying paired
 /// streams to a SPDY peer.
 ///
-/// When `pool_size > 1`, each transport gets its own reader/writer task
-/// pair and streams are distributed via power-of-two-choices across the
-/// pool for parallel writes at high concurrency. Pool size 1 keeps the
-/// original single-connection behaviour.
+/// The pool size is the number of `(writer, reader)` pairs passed to
+/// [`Session::with_config`]. With more than one pair, each transport gets
+/// its own reader/writer task pair and streams are distributed via
+/// power-of-two-choices across the pool for parallel writes at high
+/// concurrency. A single pair keeps the single-connection behaviour.
 ///
 /// # Transport break contract
 ///
