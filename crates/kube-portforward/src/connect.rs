@@ -345,6 +345,18 @@ mod tests {
     enum FallbackScenario {
         SuccessfulFallback,
         FailedFallback,
+        WebSocketUpgrade(Option<&'static str>),
+    }
+
+    fn accept_upgrade(req: &mut Request<Incoming>) {
+        let on_upgrade = hyper::upgrade::on(req);
+        tokio::spawn(async move {
+            if let Ok(upgraded) = on_upgrade.await {
+                let mut io = TokioIo::new(upgraded);
+                let mut buf = [0u8; 1024];
+                while matches!(io.read(&mut buf).await, Ok(n) if n > 0) {}
+            }
+        });
     }
 
     async fn handle_upgrade_request(
@@ -358,23 +370,27 @@ mod tests {
             .to_ascii_lowercase();
 
         if upgrade_hdr == "websocket" {
-            return Ok(Response::builder()
-                .status(StatusCode::NOT_FOUND)
-                .body(String::new())
-                .unwrap());
+            let FallbackScenario::WebSocketUpgrade(subprotocol) = scenario else {
+                return Ok(Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(String::new())
+                    .unwrap());
+            };
+            accept_upgrade(&mut req);
+            let mut response = Response::builder()
+                .status(StatusCode::SWITCHING_PROTOCOLS)
+                .header(header::UPGRADE, "websocket")
+                .header(header::CONNECTION, "Upgrade");
+            if let Some(subprotocol) = subprotocol {
+                response = response.header(header::SEC_WEBSOCKET_PROTOCOL, subprotocol);
+            }
+            return Ok(response.body(String::new()).unwrap());
         }
 
         if upgrade_hdr == "spdy/3.1" {
             return Ok(match scenario {
-                FallbackScenario::SuccessfulFallback => {
-                    let on_upgrade = hyper::upgrade::on(&mut req);
-                    tokio::spawn(async move {
-                        if let Ok(upgraded) = on_upgrade.await {
-                            let mut io = TokioIo::new(upgraded);
-                            let mut buf = [0u8; 1024];
-                            while matches!(io.read(&mut buf).await, Ok(n) if n > 0) {}
-                        }
-                    });
+                FallbackScenario::SuccessfulFallback | FallbackScenario::WebSocketUpgrade(_) => {
+                    accept_upgrade(&mut req);
                     Response::builder()
                         .status(StatusCode::SWITCHING_PROTOCOLS)
                         .header(header::UPGRADE, LEGACY_SPDY_UPGRADE)
@@ -465,6 +481,52 @@ mod tests {
             calls.is_empty(),
             "a successful fallback must not emit a recovery signal"
         );
+    }
+
+    async fn upgrade_against(scenario: FallbackScenario) -> Subprotocol {
+        let (cluster_url, server) = spawn_fake_apiserver(scenario).await;
+        let kube_client = fake_kube_client(&cluster_url);
+        let (callback, calls) = recording_callback();
+
+        let result = upgrade_spdy_with_fallback(
+            &kube_client,
+            &cluster_url,
+            "default",
+            "demo-pod",
+            &callback,
+        )
+        .await;
+        server.abort();
+
+        let upgraded =
+            result.unwrap_or_else(|e| panic!("expected the upgrade to succeed, got: {e}"));
+        assert!(
+            calls.is_empty(),
+            "a successful upgrade must not emit a recovery signal"
+        );
+        upgraded.protocol
+    }
+
+    #[tokio::test]
+    async fn websocket_upgrade_with_spdy_subprotocol_uses_tunnel() {
+        let protocol =
+            upgrade_against(FallbackScenario::WebSocketUpgrade(Some(SPDY_SUBPROTOCOL))).await;
+        assert!(matches!(protocol, Subprotocol::Spdy31Tunnel));
+    }
+
+    #[tokio::test]
+    async fn websocket_upgrade_with_wrong_subprotocol_falls_back_to_legacy() {
+        let protocol = upgrade_against(FallbackScenario::WebSocketUpgrade(Some(
+            "v5.channel.k8s.io",
+        )))
+        .await;
+        assert!(matches!(protocol, Subprotocol::LegacySpdy));
+    }
+
+    #[tokio::test]
+    async fn websocket_upgrade_without_subprotocol_falls_back_to_legacy() {
+        let protocol = upgrade_against(FallbackScenario::WebSocketUpgrade(None)).await;
+        assert!(matches!(protocol, Subprotocol::LegacySpdy));
     }
 
     #[tokio::test]
